@@ -1,0 +1,205 @@
+//! O(1) causal frontier moment scheduler.
+//!
+//! Instead of scanning backwards across `Vec<HashSet<QubitId>>`, the scheduler maintains
+//! two watermark arrays (`qubit_frontier`, `clbit_frontier`) recording the earliest moment
+//! index at which each wire is still free. Placing an operation is a max over its wires'
+//! frontiers; updating is a single pass over the operation's wires.
+
+use rustsetta_ir::{CircuitIr, ClbitId, Instruction, QubitId};
+
+/// A scheduled operation together with the moment index it was placed in.
+#[derive(Debug, Clone)]
+pub struct ScheduledOp {
+    /// Moment index (0-based, relative to the block's base) this operation occupies.
+    pub moment: usize,
+    /// The IR instruction.
+    pub instruction: Instruction,
+}
+
+/// O(1) causal frontier scheduler that packs IR instructions into Cirq `Moment` slices.
+#[derive(Debug, Clone)]
+pub struct CausalScheduler {
+    /// Earliest free moment per qubit.
+    qubit_frontier: Vec<usize>,
+    /// Earliest free moment per classical bit.
+    clbit_frontier: Vec<usize>,
+    /// Number of moments emitted so far.
+    num_moments: usize,
+}
+
+impl CausalScheduler {
+    /// Creates a scheduler sized for the circuit's wire counts.
+    pub fn new(num_qubits: u32, num_clbits: u32) -> Self {
+        Self {
+            qubit_frontier: vec![0; num_qubits as usize],
+            clbit_frontier: vec![0; num_clbits as usize],
+            num_moments: 0,
+        }
+    }
+
+    /// Number of moments scheduled so far.
+    pub fn num_moments(&self) -> usize {
+        self.num_moments
+    }
+
+    /// Computes the causal moment index for an operation touching `qubits` and `clbits`.
+    pub fn compute_moment(&self, qubits: &[QubitId], clbits: &[ClbitId]) -> usize {
+        let mut m = 0usize;
+        for &q in qubits {
+            m = m.max(self.qubit_frontier.get(q as usize).copied().unwrap_or(0));
+        }
+        for &c in clbits {
+            m = m.max(self.clbit_frontier.get(c as usize).copied().unwrap_or(0));
+        }
+        m
+    }
+
+    /// Places an operation at its causal moment and advances the wire frontiers.
+    ///
+    /// Returns the moment index the operation was placed in.
+    pub fn place(&mut self, qubits: &[QubitId], clbits: &[ClbitId]) -> usize {
+        let m = self.compute_moment(qubits, clbits);
+        for &q in qubits {
+            if let Some(slot) = self.qubit_frontier.get_mut(q as usize) {
+                *slot = (*slot).max(m + 1);
+            }
+        }
+        for &c in clbits {
+            if let Some(slot) = self.clbit_frontier.get_mut(c as usize) {
+                *slot = (*slot).max(m + 1);
+            }
+        }
+        self.num_moments = self.num_moments.max(m + 1);
+        m
+    }
+
+    /// Schedules a barrier on `qubits`: aligns all listed wires to the maximum frontier
+    /// without consuming a new moment index.
+    pub fn align_barrier(&mut self, qubits: &[QubitId]) -> usize {
+        if qubits.is_empty() {
+            return self.num_moments.saturating_sub(1);
+        }
+        let max_frontier = qubits
+            .iter()
+            .map(|&q| self.qubit_frontier.get(q as usize).copied().unwrap_or(0))
+            .max()
+            .unwrap_or(0);
+        for &q in qubits {
+            if let Some(slot) = self.qubit_frontier.get_mut(q as usize) {
+                *slot = max_frontier;
+            }
+        }
+        // The barrier occupies the aligned moment; ensure num_moments reflects it.
+        self.num_moments = self.num_moments.max(max_frontier + 1);
+        max_frontier
+    }
+
+    fn advance_qubit(&mut self, q: QubitId, m: usize) {
+        if let Some(slot) = self.qubit_frontier.get_mut(q as usize) {
+            *slot = (*slot).max(m + 1);
+        }
+    }
+
+    fn advance_clbit(&mut self, c: ClbitId, m: usize) {
+        if let Some(slot) = self.clbit_frontier.get_mut(c as usize) {
+            *slot = (*slot).max(m + 1);
+        }
+    }
+
+    /// Runs the full scheduling pass over a circuit's instruction list.
+    ///
+    /// Returns one `Vec<ScheduledOp>` per moment, dense up to the highest moment used.
+    pub fn schedule(ir: &CircuitIr) -> Vec<Vec<ScheduledOp>> {
+        let mut scheduler = CausalScheduler::new(ir.num_qubits, ir.num_clbits);
+        let mut moments = schedule_block(&mut scheduler, &ir.instructions);
+        // Pad to the highest moment index actually used (push_op may exceed num_moments
+        // when an IfElse or barrier is placed beyond the last `place()` call).
+        let target = moments.len().max(scheduler.num_moments());
+        moments.resize_with(target, Vec::new);
+        moments
+    }
+}
+
+/// Schedules a block of instructions, returning moments relative to the block's base (0).
+pub fn schedule_block(
+    scheduler: &mut CausalScheduler,
+    instrs: &[Instruction],
+) -> Vec<Vec<ScheduledOp>> {
+    let mut moments: Vec<Vec<ScheduledOp>> = Vec::new();
+
+    for instruction in instrs {
+        match instruction {
+            Instruction::Gate {
+                qubits, modifiers, ..
+            } => {
+                let n_ctrl = modifiers.controls.len();
+                let (controls, targets) = qubits.split_at(n_ctrl);
+                let m = scheduler.place(targets, &[]);
+                push_op(&mut moments, m, instruction.clone());
+                for &c in controls {
+                    scheduler.advance_qubit(c, m);
+                }
+            }
+            Instruction::Measure {
+                qubit, clbit, ..
+            } => {
+                let clbits: &[ClbitId] = match clbit {
+                    Some(c) => std::slice::from_ref(c),
+                    None => &[],
+                };
+                let m = scheduler.place(&[*qubit], clbits);
+                push_op(&mut moments, m, instruction.clone());
+            }
+            Instruction::Reset { qubit, .. } => {
+                let m = scheduler.place(&[*qubit], &[]);
+                push_op(&mut moments, m, instruction.clone());
+            }
+            Instruction::Barrier { qubits, .. } => {
+                let m = scheduler.align_barrier(qubits);
+                push_op(&mut moments, m, instruction.clone());
+            }
+            Instruction::Delay { qubits, .. } => {
+                let m = scheduler.place(qubits, &[]);
+                push_op(&mut moments, m, instruction.clone());
+            }
+            Instruction::IfElse {
+                condition,
+                then_body,
+                else_body,
+                ..
+            } => {
+                let clbits = condition.referenced_clbits();
+                // The IfElse reads classical bits; it must wait for those measurements.
+                let m = scheduler.compute_moment(&[], &clbits);
+                // Schedule both bodies recursively to advance wire frontiers for causality
+                // (so later operations respect the IfElse's qubit/clbit usage), but do NOT
+                // merge their ops into the parent moments: the bodies are emitted exclusively
+                // inside the ClassicallyControlledOperation by the emitter.
+                schedule_block(scheduler, then_body);
+                schedule_block(scheduler, else_body);
+                // Record the IfElse op itself at its condition moment.
+                push_op(&mut moments, m, instruction.clone());
+                for &c in &clbits {
+                    scheduler.advance_clbit(c, m);
+                }
+            }
+            Instruction::DefcalStub { qubits, .. } => {
+                let m = scheduler.place(qubits, &[]);
+                push_op(&mut moments, m, instruction.clone());
+            }
+        }
+    }
+
+    moments
+}
+
+fn push_op(moments: &mut Vec<Vec<ScheduledOp>>, m: usize, instruction: Instruction) {
+    if moments.len() <= m {
+        moments.resize_with(m + 1, Vec::new);
+    }
+    moments[m].push(ScheduledOp {
+        moment: m,
+        instruction,
+    });
+}
+
