@@ -17,3 +17,6 @@ python/rustsetta/_native*.pyd
 # Nix
 .devenv/
 result/
+
+# Jupyter
+.ipynb_checkpoints/
