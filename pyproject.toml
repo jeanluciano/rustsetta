@@ -1,0 +1,31 @@
+[build-system]
+requires = ["maturin>=1.7,<2.0"]
+build-backend = "maturin"
+
+[project]
+name = "rustsetta"
+version = "0.1.0"
+description = "Pure-Rust OpenQASM 3.0 parser, pre-flight linter, and Qiskit/Cirq IR bridge"
+readme = "plan.md"
+requires-python = ">=3.10"
+license = { text = "Apache-2.0" }
+dependencies = []
+
+[project.optional-dependencies]
+qiskit = ["qiskit>=1.2"]
+cirq = ["cirq-core>=1.4"]
+jupyter = ["ipython>=8.0"]
+dev = [
+    "pytest>=8.0",
+    "qiskit>=1.2",
+    "cirq-core>=1.4",
+    "ipython>=8.0",
+]
+
+[tool.maturin]
+manifest-path = "crates/rustsetta-py/Cargo.toml"
+python-source = "python"
+module-name = "rustsetta._native"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

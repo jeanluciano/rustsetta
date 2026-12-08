@@ -1,0 +1,35 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/rustsetta-syntax",
+    "crates/rustsetta-ir",
+    "crates/rustsetta-cirq",
+    "crates/rustsetta-py",
+    "crates/rustsetta-emit-stim",
+]
+default-members = [
+    "crates/rustsetta-syntax",
+    "crates/rustsetta-ir",
+    "crates/rustsetta-cirq",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+repository = "https://github.com/jean/rustsetta"
+
+[workspace.dependencies]
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+thiserror = "2.0"
+pyo3 = { version = "0.30", features = ["abi3-py310"] }
+rustsetta-syntax = { path = "crates/rustsetta-syntax" }
+rustsetta-ir = { path = "crates/rustsetta-ir" }
+rustsetta-emit-stim = { path = "crates/rustsetta-emit-stim" }
+rustsetta-cirq = { path = "crates/rustsetta-cirq" }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true
