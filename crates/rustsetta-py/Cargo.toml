@@ -1,0 +1,18 @@
+[package]
+name = "rustsetta-py"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "PyO3 extension module exposing rustsetta lint, compile, and Cirq JSON emission to Python"
+
+[lib]
+name = "_native"
+crate-type = ["cdylib"]
+
+[dependencies]
+rustsetta-ir.workspace = true
+rustsetta-syntax.workspace = true
+rustsetta-emit-stim.workspace = true
+rustsetta-cirq.workspace = true
+pyo3.workspace = true
+serde_json.workspace = true
