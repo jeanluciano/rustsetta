@@ -15,6 +15,7 @@ NOTEBOOKS = [
     REPO_ROOT / "notebook/chapters/01_classical_computing/01_01_bits_and_circuits.ipynb",
     REPO_ROOT / "notebook/chapters/02_quantum_computing/02_02_entanglement.ipynb",
     REPO_ROOT / "notebook/chapters/03_quantum_protocols/03_02_teleportation.ipynb",
+    REPO_ROOT / "notebook/openqasm_features.ipynb",
 ]
 
 pytestmark = pytest.mark.notebooks  # custom marker, registered in pyproject
