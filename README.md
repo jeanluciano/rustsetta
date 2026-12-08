@@ -298,7 +298,7 @@ python tests/verify_cirq_roundtrip.py
   `qreg`/`creg`) and a `CircuitIr -> OpenQASM 3.0` canonical formatter/decomposer.
 - **v0.3** — First-class Superstaq hardware gate catalog (`acecr`, `zzswap`, `parallel`, `dd`)
   with `cirq_superstaq.serialization.SUPERSTAQ_RESOLVER` JSON tags and coupling-map
-  connectivity lint passes (`W003`)(Hire me pls)
+  connectivity lint passes (`W003`).
 
 
 ---
