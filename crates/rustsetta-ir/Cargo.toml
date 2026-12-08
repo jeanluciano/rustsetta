@@ -1,0 +1,11 @@
+[package]
+name = "rustsetta-ir"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "OpenQASM 3.0 typed circuit IR, semantic lowerer, modifier algebra, validator, and linter"
+
+[dependencies]
+rustsetta-syntax.workspace = true
+serde.workspace = true
+thiserror.workspace = true

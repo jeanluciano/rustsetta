@@ -1,0 +1,166 @@
+#![forbid(unsafe_code)]
+
+pub mod diag;
+pub mod ir;
+pub mod lint;
+pub mod lower;
+pub mod validate;
+
+pub use diag::{Diagnostic, LintReport, Severity};
+pub use ir::{
+    CircuitIr, ClassicalCondition, ClbitId, CompileLimits, ControlPolarity, Duration,
+    GateModifiers, InputParamDecl, Instruction, ParamExpr, QubitId, RegisterDecl, TimeUnit,
+};
+pub use lint::{lint_source, lint_source_with_limits};
+pub use lower::{atomic_stdgate_arity, compile_qasm3, compile_qasm3_with_limits, lower_parsed_source};
+pub use validate::validate_circuit;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lowers_bell_state_and_catches_aliasing() {
+        let valid = r#"
+            OPENQASM 3.0;
+            include "stdgates.inc";
+            qubit[2] q;
+            bit[2] c;
+            h q[0];
+            cx q[0], q[1];
+            c = measure q;
+        "#;
+        let ir = compile_qasm3(valid).expect("Bell state should lower cleanly");
+        assert_eq!(ir.num_qubits, 2);
+        assert_eq!(ir.num_clbits, 2);
+        assert_eq!(ir.instructions.len(), 4);
+
+        let aliased = r#"
+            OPENQASM 3.0;
+            include "stdgates.inc";
+            qubit[2] q;
+            let a = q[0];
+            cx a, q[0];
+        "#;
+        let errs = compile_qasm3(aliased).unwrap_err();
+        assert_eq!(errs[0].code, "E002");
+    }
+
+    #[test]
+    fn rejects_negative_array_index_instead_of_saturating_to_zero() {
+        let src = r#"
+            OPENQASM 3.0;
+            include "stdgates.inc";
+            qubit[3] q;
+            for int i in [0:1] {
+                h q[i - 1];
+            }
+        "#;
+        let errs = compile_qasm3(src).unwrap_err();
+        assert_eq!(errs[0].code, "E003");
+        assert!(errs[0].message.contains("-1"));
+    }
+
+    #[test]
+    fn rejects_mismatched_register_broadcast_without_panicking() {
+        let src = r#"
+            OPENQASM 3.0;
+            include "stdgates.inc";
+            qubit[2] a;
+            qubit[3] b;
+            cx a, b;
+        "#;
+        let errs = compile_qasm3(src).unwrap_err();
+        assert_eq!(errs[0].code, "E005");
+    }
+
+    #[test]
+    fn lowers_modifiers_and_gphase_on_user_defined_gate() {
+        let src = r#"
+            OPENQASM 3.0;
+            include "stdgates.inc";
+
+            gate my_seq(theta) a, b {
+                gphase(-theta / 2);
+                h a;
+                rz(theta) b;
+            }
+
+            qubit[3] q;
+            ctrl @ inv @ my_seq(pi / 2) q[0], q[1], q[2];
+        "#;
+        let ir = compile_qasm3(src).expect("ctrl @ inv @ user gate should lower cleanly");
+        // Reversed order: controlled inv-rz on (q[0], q[2]), controlled inv-h on (q[0], q[1]),
+        // plus promoted controlled gphase (+pi/4) -> `p(pi/4) q[0]`!
+        assert_eq!(ir.instructions.len(), 3);
+        match (&ir.instructions[0], &ir.instructions[1], &ir.instructions[2]) {
+            (
+                Instruction::Gate { name: g0, qubits: q0, modifiers: m0, .. },
+                Instruction::Gate { name: g1, qubits: q1, modifiers: m1, .. },
+                Instruction::Gate { name: g2, qubits: q2, params: p2, .. },
+            ) => {
+                assert_eq!(g0, "rz");
+                assert_eq!(q0, &[0, 2]);
+                assert!(m0.adjoint);
+                assert_eq!(m0.controls, vec![ControlPolarity::Pos]);
+
+                assert_eq!(g1, "h");
+                assert_eq!(q1, &[0, 1]);
+                assert!(m1.adjoint);
+                assert_eq!(m1.controls, vec![ControlPolarity::Pos]);
+
+                assert_eq!(g2, "p");
+                assert_eq!(q2, &[0]);
+                assert!((p2[0].as_const().unwrap() - std::f64::consts::FRAC_PI_4).abs() < 1e-12);
+            }
+            other => panic!("unexpected lowered instructions: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn enforces_compile_limits_against_runaway_unrolling() {
+        let src = r#"
+            OPENQASM 3.0;
+            include "stdgates.inc";
+            qubit[1] q;
+            for int i in [0:5000] {
+                h q[0];
+            }
+        "#;
+        let limits = CompileLimits {
+            max_loop_iterations: 100,
+            ..CompileLimits::default()
+        };
+        let errs = compile_qasm3_with_limits(src, limits).unwrap_err();
+        assert_eq!(errs[0].code, "E007");
+    }
+
+    #[test]
+    fn linter_recurses_into_ifelse_and_deduplicates_loop_warnings() {
+        let src = r#"OPENQASM 3.0;
+include "stdgates.inc";
+qubit[3] q;
+bit[1] c;
+h q[0];
+c[0] = measure q[0];
+if (c[0] == 1) {
+    for int i in [0:4] {
+        rx(pi / 4) q[1];
+    }
+    c[0] = measure q[1];
+}
+"#;
+        let report = lint_source(src, Some(&["h".into(), "cx".into(), "rz".into()]));
+        assert!(!report.has_errors());
+        let w001: Vec<_> = report.diagnostics.iter().filter(|d| d.code == "W001").collect();
+        // Deduplicated to 1 warning despite 5 loop iterations, and found inside `if`!
+        assert_eq!(w001.len(), 1);
+        assert_eq!(w001[0].location.line, 9);
+
+        // q[1] WAS used and measured inside `if`, so only q[2] should trigger W002 and zero H001!
+        let w002: Vec<_> = report.diagnostics.iter().filter(|d| d.code == "W002").collect();
+        assert_eq!(w002.len(), 1);
+        assert!(w002[0].message.contains("q[2]"));
+        assert!(!report.diagnostics.iter().any(|d| d.code == "H001"));
+    }
+}

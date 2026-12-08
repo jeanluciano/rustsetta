@@ -1,0 +1,2118 @@
+use crate::diag::Diagnostic;
+use crate::ir::*;
+use crate::validate::validate_circuit;
+use rustsetta_syntax::ast::{
+    self, AssignRhs, BinaryOp, ClassicalInit, Expr, ForIterable, GateOperand, Ident, IndexItem,
+    IndexedTarget, ModifierKind, ModifierNode, RangeExpr, ScalarType, Stmt, TypeSpec, UnaryOp,
+};
+use rustsetta_syntax::{parse_qasm3_source, ParsedSource, SourceMap, SourceSpan};
+use std::collections::{HashMap, HashSet};
+
+/// Standard gates preserved as atomic IR operations rather than decomposing down to `U` and `CX`.
+/// Returns `(num_params, num_target_qubits)`.
+pub fn atomic_stdgate_arity(name: &str) -> Option<(usize, usize)> {
+    let arity = match name {
+        "U" | "u" | "u3" => (3, 1),
+        "u2" => (2, 1),
+        "u1" | "p" | "rx" | "ry" | "rz" => (1, 1),
+        "id" | "x" | "y" | "z" | "h" | "s" | "sdg" | "t" | "tdg" | "sx" | "sxdg" => (0, 1),
+        "cx" | "CX" | "cy" | "cz" | "ch" | "swap" | "iswap" => (0, 2),
+        "cp" | "crx" | "cry" | "crz" => (1, 2),
+        "cu" => (4, 2),
+        "ccx" | "cswap" => (0, 3),
+        _ => return None,
+    };
+    Some(arity)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum ConstVal {
+    Int(i64),
+    Float(f64),
+    Bool(bool),
+}
+
+impl ConstVal {
+    fn as_f64(self) -> Option<f64> {
+        match self {
+            Self::Int(i) => Some(i as f64),
+            Self::Float(f) => Some(f),
+            Self::Bool(_) => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct UserGateDecl {
+    params: Vec<String>,
+    qubits: Vec<String>,
+    body: Vec<Stmt>,
+}
+
+pub fn compile_qasm3(source: &str) -> Result<CircuitIr, Vec<Diagnostic>> {
+    compile_qasm3_with_limits(source, CompileLimits::default())
+}
+
+pub fn compile_qasm3_with_limits(
+    source: &str,
+    limits: CompileLimits,
+) -> Result<CircuitIr, Vec<Diagnostic>> {
+    let parsed = parse_qasm3_source(source);
+    lower_parsed_source(&parsed, limits)
+}
+
+pub fn lower_parsed_source(
+    parsed: &ParsedSource,
+    limits: CompileLimits,
+) -> Result<CircuitIr, Vec<Diagnostic>> {
+    if !parsed.errors.is_empty() {
+        let diags = parsed
+            .errors
+            .iter()
+            .map(|e| {
+                Diagnostic::error(
+                    "E001",
+                    e.message.clone(),
+                    e.span,
+                    &parsed.source_map,
+                    e.hint.clone(),
+                )
+            })
+            .collect();
+        return Err(diags);
+    }
+
+    let mut lowerer = Lowerer::new(&parsed.source_map, limits);
+
+    // Pre-load virtual included gate declarations (e.g. `stdgates.inc`)
+    let included_map: HashMap<&str, &ast::Program> = parsed
+        .includes
+        .iter()
+        .map(|(path, _, prog)| (path.as_str(), prog))
+        .collect();
+
+    let mut instructions = Vec::new();
+    for stmt in &parsed.program.stmts {
+        if let Stmt::Include { path, .. } = stmt {
+            if let Some(inc_prog) = included_map.get(path.as_str()) {
+                for inc_stmt in &inc_prog.stmts {
+                    if let Err(diag) = lowerer.lower_stmt(inc_stmt, &mut instructions) {
+                        return Err(vec![diag]);
+                    }
+                }
+            }
+            continue;
+        }
+        if let Err(diag) = lowerer.lower_stmt(stmt, &mut instructions) {
+            return Err(vec![diag]);
+        }
+    }
+
+    let ir = CircuitIr {
+        num_qubits: lowerer.num_qubits,
+        num_clbits: lowerer.num_clbits,
+        qregs: lowerer.qregs,
+        cregs: lowerer.cregs,
+        input_params: lowerer.input_params,
+        qubit_decl_spans: lowerer.qubit_decl_spans,
+        global_phase: lowerer.global_phase.simplify(),
+        instructions,
+    };
+
+    let val_diags = validate_circuit(&ir, &parsed.source_map);
+    if !val_diags.is_empty() {
+        return Err(val_diags);
+    }
+
+    Ok(ir)
+}
+
+struct Lowerer<'a> {
+    source_map: &'a SourceMap,
+    limits: CompileLimits,
+    num_qubits: u32,
+    num_clbits: u32,
+    qregs: Vec<RegisterDecl>,
+    cregs: Vec<RegisterDecl>,
+    input_params: Vec<InputParamDecl>,
+    qubit_decl_spans: Vec<SourceSpan>,
+    global_phase: ParamExpr,
+
+    qubit_env: HashMap<String, Vec<QubitId>>,
+    clbit_env: HashMap<String, Vec<ClbitId>>,
+    const_env: HashMap<String, ConstVal>,
+    param_env: HashMap<String, ParamExpr>,
+    input_names: HashSet<String>,
+
+    /// Declared atomic gate signatures `(num_params, num_qubits)` (`U` is always built-in).
+    declared_atomic_gates: HashMap<String, Option<(usize, usize)>>,
+    user_gates: HashMap<String, UserGateDecl>,
+    call_stack: Vec<String>,
+    total_emitted_instructions: usize,
+    in_gate_body: bool,
+}
+
+impl<'a> Lowerer<'a> {
+    fn new(source_map: &'a SourceMap, limits: CompileLimits) -> Self {
+        let mut declared_atomic_gates = HashMap::new();
+        // OpenQASM 3.0 built-in universal gate `U(θ, φ, λ) q` is available without includes
+        declared_atomic_gates.insert("U".to_string(), Some((3, 1)));
+
+        Self {
+            source_map,
+            limits,
+            num_qubits: 0,
+            num_clbits: 0,
+            qregs: Vec::new(),
+            cregs: Vec::new(),
+            input_params: Vec::new(),
+            qubit_decl_spans: Vec::new(),
+            global_phase: ParamExpr::zero(),
+            qubit_env: HashMap::new(),
+            clbit_env: HashMap::new(),
+            const_env: HashMap::new(),
+            param_env: HashMap::new(),
+            input_names: HashSet::new(),
+            declared_atomic_gates,
+            user_gates: HashMap::new(),
+            call_stack: Vec::new(),
+            total_emitted_instructions: 0,
+            in_gate_body: false,
+        }
+    }
+
+    fn err(
+        &self,
+        code: &'static str,
+        msg: impl Into<String>,
+        span: SourceSpan,
+        hint: Option<String>,
+    ) -> Diagnostic {
+        Diagnostic::error(code, msg, span, self.source_map, hint)
+    }
+
+    fn push_instr(
+        &mut self,
+        out: &mut Vec<Instruction>,
+        instr: Instruction,
+        span: SourceSpan,
+    ) -> Result<(), Diagnostic> {
+        self.total_emitted_instructions += 1;
+        if self.total_emitted_instructions > self.limits.max_instructions {
+            return Err(self.err(
+                "E007",
+                format!(
+                    "instruction count exceeded CompileLimits::max_instructions ({})",
+                    self.limits.max_instructions
+                ),
+                span,
+                Some("Reduce loop bounds or increase CompileLimits::max_instructions.".into()),
+            ));
+        }
+        out.push(instr);
+        Ok(())
+    }
+
+    fn ensure_hardware_qubit(&mut self, hw_id: u32, span: SourceSpan) -> Result<QubitId, Diagnostic> {
+        let needed = hw_id.checked_add(1).ok_or_else(|| {
+            self.err("E003", format!("hardware qubit ${hw_id} overflows u32"), span, None)
+        })?;
+        if needed > self.limits.max_qubits {
+            return Err(self.err(
+                "E007",
+                format!(
+                    "hardware qubit ${hw_id} exceeds max_qubits ({})",
+                    self.limits.max_qubits
+                ),
+                span,
+                None,
+            ));
+        }
+        if needed > self.num_qubits {
+            let extra = (needed - self.num_qubits) as usize;
+            self.qubit_decl_spans
+                .extend(std::iter::repeat(span).take(extra));
+            self.num_qubits = needed;
+        }
+        Ok(hw_id)
+    }
+
+    fn lower_stmt(&mut self, stmt: &Stmt, out: &mut Vec<Instruction>) -> Result<(), Diagnostic> {
+        match stmt {
+            Stmt::Include { .. } => Ok(()),
+
+            Stmt::QuantumDecl { ty, name, span } => {
+                if self.in_gate_body {
+                    return Err(self.err(
+                        "E006",
+                        "cannot declare qubits inside a 'gate' definition",
+                        *span,
+                        None,
+                    ));
+                }
+                if self.qubit_env.contains_key(&name.name) {
+                    return Err(self.err(
+                        "E004",
+                        format!("duplicate quantum register or alias '{}'", name.name),
+                        name.span,
+                        None,
+                    ));
+                }
+                let len = self.resolve_decl_width(ty, "qubit")?;
+                let new_total = self.num_qubits.checked_add(len).ok_or_else(|| {
+                    self.err("E007", "total qubit count overflowed", *span, None)
+                })?;
+                if new_total > self.limits.max_qubits {
+                    return Err(self.err(
+                        "E007",
+                        format!(
+                            "circuit qubit count {new_total} exceeds max_qubits ({})",
+                            self.limits.max_qubits
+                        ),
+                        *span,
+                        None,
+                    ));
+                }
+
+                let start = self.num_qubits;
+                self.num_qubits = new_total;
+                let wires: Vec<QubitId> = (start..start + len).collect();
+                self.qubit_decl_spans
+                    .extend(std::iter::repeat(*span).take(len as usize));
+                self.qregs.push(RegisterDecl {
+                    name: name.name.clone(),
+                    start,
+                    len,
+                    decl_span: *span,
+                });
+                self.qubit_env.insert(name.name.clone(), wires);
+                Ok(())
+            }
+
+            Stmt::ClassicalDecl {
+                is_const,
+                ty,
+                name,
+                init,
+                span,
+            } => self.lower_classical_decl(*is_const, ty, name, init.as_ref(), *span, out),
+
+            Stmt::InputDecl { ty, name, span } => {
+                if self.in_gate_body {
+                    return Err(self.err(
+                        "E006",
+                        "'input' declarations are only valid at global scope",
+                        *span,
+                        None,
+                    ));
+                }
+                if !matches!(ty.scalar, ScalarType::Float | ScalarType::Angle | ScalarType::Int | ScalarType::Uint) {
+                    return Err(self.err(
+                        "E006",
+                        format!("unsupported 'input' parameter type {:?}", ty.scalar),
+                        ty.span,
+                        Some("Use 'input float[64] theta;' or 'input angle theta;'.".into()),
+                    ));
+                }
+                let scalar_type = format!("{:?}", ty.scalar).to_lowercase();
+                self.input_names.insert(name.name.clone());
+                self.param_env
+                    .insert(name.name.clone(), ParamExpr::Symbol(name.name.clone()));
+                self.input_params.push(InputParamDecl {
+                    name: name.name.clone(),
+                    scalar_type,
+                    decl_span: *span,
+                });
+                Ok(())
+            }
+
+            Stmt::AliasDecl { name, value, span } => {
+                let mut aliased = Vec::new();
+                for term in &value.terms {
+                    aliased.extend(self.resolve_gate_operand(term)?);
+                }
+                if aliased.is_empty() {
+                    return Err(self.err(
+                        "E003",
+                        format!("alias '{}' resolved to 0 qubits", name.name),
+                        *span,
+                        None,
+                    ));
+                }
+                self.qubit_env.insert(name.name.clone(), aliased);
+                Ok(())
+            }
+
+            Stmt::GateDecl {
+                name,
+                params,
+                qubits,
+                body,
+                ..
+            } => {
+                if let Some(arity) = atomic_stdgate_arity(&name.name) {
+                    self.declared_atomic_gates
+                        .insert(name.name.clone(), Some(arity));
+                } else {
+                    self.user_gates.insert(
+                        name.name.clone(),
+                        UserGateDecl {
+                            params: params.iter().map(|p| p.name.clone()).collect(),
+                            qubits: qubits.iter().map(|q| q.name.clone()).collect(),
+                            body: body.clone(),
+                        },
+                    );
+                }
+                Ok(())
+            }
+
+            Stmt::DefcalStub { name, qubits, span } => {
+                let mut resolved_qubits = Vec::new();
+                for op in qubits {
+                    resolved_qubits.extend(self.resolve_gate_operand(op)?);
+                }
+                // Register calibrated gate name as a valid opaque hardware gate
+                self.declared_atomic_gates
+                    .entry(name.name.clone())
+                    .or_insert(None);
+                self.push_instr(
+                    out,
+                    Instruction::DefcalStub {
+                        name: name.name.clone(),
+                        qubits: resolved_qubits,
+                        span: *span,
+                    },
+                    *span,
+                )
+            }
+
+            Stmt::Gphase {
+                modifiers,
+                angle,
+                span,
+            } => {
+                let mods = self.extract_modifiers(modifiers)?;
+                if !mods.controls.is_empty() {
+                    return Err(self.err(
+                        "E004",
+                        "controlled 'gphase' requires control qubit operands",
+                        *span,
+                        None,
+                    ));
+                }
+                let mut phase = self.eval_param_expr(angle)?;
+                phase = ParamExpr::Mul(Box::new(phase), Box::new(mods.power)).simplify();
+                if mods.adjoint {
+                    phase = phase.negate();
+                }
+                self.global_phase =
+                    ParamExpr::Add(Box::new(self.global_phase.clone()), Box::new(phase)).simplify();
+                Ok(())
+            }
+
+            Stmt::GateCall {
+                modifiers,
+                name,
+                params,
+                qubits,
+                span,
+            } => self.lower_gate_call(modifiers, name, params, qubits, *span, out),
+
+            Stmt::Measure {
+                qubit,
+                target,
+                span,
+            } => {
+                if self.in_gate_body {
+                    return Err(self.err(
+                        "E006",
+                        "'measure' is not permitted inside a unitary 'gate' body",
+                        *span,
+                        None,
+                    ));
+                }
+                let qs = self.resolve_gate_operand(qubit)?;
+                if let Some(tgt) = target {
+                    let cs = self.resolve_clbit_target(tgt)?;
+                    self.emit_measurements(&qs, Some(&cs), *span, out)
+                } else {
+                    self.emit_measurements(&qs, None, *span, out)
+                }
+            }
+
+            Stmt::Assign {
+                target,
+                value,
+                span,
+            } => match value {
+                AssignRhs::Measure(op) => {
+                    if self.in_gate_body {
+                        return Err(self.err(
+                            "E006",
+                            "'measure' is not permitted inside a unitary 'gate' body",
+                            *span,
+                            None,
+                        ));
+                    }
+                    let qs = self.resolve_gate_operand(op)?;
+                    let cs = self.resolve_clbit_target(target)?;
+                    self.emit_measurements(&qs, Some(&cs), *span, out)
+                }
+                AssignRhs::Expr(expr) => {
+                    if !target.indices.is_empty() || self.clbit_env.contains_key(&target.name.name) {
+                        return Err(self.err(
+                            "E006",
+                            "runtime classical bit mutation is deferred beyond v0.1",
+                            *span,
+                            Some("Use compile-time 'const' variables or 'c = measure q;'.".into()),
+                        ));
+                    }
+                    let val = self.eval_const_val(expr)?;
+                    self.const_env.insert(target.name.name.clone(), val);
+                    if let Some(f) = val.as_f64() {
+                        self.param_env
+                            .insert(target.name.name.clone(), ParamExpr::Const(f));
+                    }
+                    Ok(())
+                }
+            },
+
+            Stmt::Reset { operand, span } => {
+                if self.in_gate_body {
+                    return Err(self.err(
+                        "E006",
+                        "'reset' is not permitted inside a unitary 'gate' body",
+                        *span,
+                        None,
+                    ));
+                }
+                for q in self.resolve_gate_operand(operand)? {
+                    self.push_instr(out, Instruction::Reset { qubit: q, span: *span }, *span)?;
+                }
+                Ok(())
+            }
+
+            Stmt::Barrier { operands, span } => {
+                let qubits = if operands.is_empty() {
+                    (0..self.num_qubits).collect()
+                } else {
+                    let mut qs = Vec::new();
+                    for op in operands {
+                        qs.extend(self.resolve_gate_operand(op)?);
+                    }
+                    qs
+                };
+                self.push_instr(out, Instruction::Barrier { qubits, span: *span }, *span)
+            }
+
+            Stmt::Delay {
+                duration,
+                operands,
+                span,
+            } => {
+                if self.in_gate_body {
+                    return Err(self.err(
+                        "E006",
+                        "'delay' is not permitted inside a unitary 'gate' body",
+                        *span,
+                        None,
+                    ));
+                }
+                let dur = self.eval_duration_expr(duration)?;
+                let qubits = if operands.is_empty() {
+                    (0..self.num_qubits).collect()
+                } else {
+                    let mut qs = Vec::new();
+                    for op in operands {
+                        qs.extend(self.resolve_gate_operand(op)?);
+                    }
+                    qs
+                };
+                self.push_instr(
+                    out,
+                    Instruction::Delay {
+                        duration: dur,
+                        qubits,
+                        span: *span,
+                    },
+                    *span,
+                )
+            }
+
+            Stmt::If {
+                condition,
+                then_body,
+                else_body,
+                span,
+            } => {
+                if self.in_gate_body {
+                    return Err(self.err(
+                        "E006",
+                        "classical 'if' branching is not permitted inside a unitary 'gate' body",
+                        *span,
+                        None,
+                    ));
+                }
+                // If condition is purely compile-time constant, fold branch statically!
+                if let Ok(ConstVal::Bool(b)) = self.eval_const_val(condition) {
+                    if b {
+                        for s in then_body {
+                            self.lower_stmt(s, out)?;
+                        }
+                    } else if let Some(eb) = else_body {
+                        for s in eb {
+                            self.lower_stmt(s, out)?;
+                        }
+                    }
+                    return Ok(());
+                }
+
+                let cond = self.resolve_classical_condition(condition)?;
+                let mut lowered_then = Vec::new();
+                for s in then_body {
+                    self.lower_stmt(s, &mut lowered_then)?;
+                }
+                let mut lowered_else = Vec::new();
+                if let Some(eb) = else_body {
+                    for s in eb {
+                        self.lower_stmt(s, &mut lowered_else)?;
+                    }
+                }
+                self.push_instr(
+                    out,
+                    Instruction::IfElse {
+                        condition: cond,
+                        then_body: lowered_then,
+                        else_body: lowered_else,
+                        span: *span,
+                    },
+                    *span,
+                )
+            }
+
+            Stmt::For {
+                var_name,
+                iterable,
+                body,
+                span,
+                ..
+            } => self.lower_for_stmt(var_name, iterable, body, *span, out),
+
+            Stmt::Unsupported { construct, span } => Err(self.err(
+                "E006",
+                format!("OpenQASM 3.0 '{construct}' construct is deferred beyond v0.1"),
+                *span,
+                None,
+            )),
+        }
+    }
+
+    fn lower_classical_decl(
+        &mut self,
+        is_const: bool,
+        ty: &TypeSpec,
+        name: &Ident,
+        init: Option<&ClassicalInit>,
+        span: SourceSpan,
+        out: &mut Vec<Instruction>,
+    ) -> Result<(), Diagnostic> {
+        match ty.scalar {
+            ScalarType::Bit if !is_const => {
+                if self.in_gate_body {
+                    return Err(self.err(
+                        "E006",
+                        "cannot declare classical bit registers inside a 'gate' body",
+                        span,
+                        None,
+                    ));
+                }
+                if self.clbit_env.contains_key(&name.name) {
+                    return Err(self.err(
+                        "E004",
+                        format!("duplicate classical register '{}'", name.name),
+                        name.span,
+                        None,
+                    ));
+                }
+                let len = self.resolve_decl_width(ty, "bit")?;
+                let new_total = self.num_clbits.checked_add(len).ok_or_else(|| {
+                    self.err("E007", "total classical bit count overflowed", span, None)
+                })?;
+                if new_total > self.limits.max_clbits {
+                    return Err(self.err(
+                        "E007",
+                        format!(
+                            "classical bit count {new_total} exceeds max_clbits ({})",
+                            self.limits.max_clbits
+                        ),
+                        span,
+                        None,
+                    ));
+                }
+
+                let start = self.num_clbits;
+                self.num_clbits = new_total;
+                let wires: Vec<ClbitId> = (start..start + len).collect();
+                self.cregs.push(RegisterDecl {
+                    name: name.name.clone(),
+                    start,
+                    len,
+                    decl_span: span,
+                });
+                self.clbit_env.insert(name.name.clone(), wires.clone());
+
+                if let Some(ClassicalInit::Measure(op)) = init {
+                    let qs = self.resolve_gate_operand(op)?;
+                    self.emit_measurements(&qs, Some(&wires), span, out)?;
+                }
+                Ok(())
+            }
+            _ => {
+                if let Some(init_val) = init {
+                    match init_val {
+                        ClassicalInit::Expr(expr) => {
+                            let val = self.eval_const_val(expr)?;
+                            self.const_env.insert(name.name.clone(), val);
+                            if let Some(f) = val.as_f64() {
+                                self.param_env
+                                    .insert(name.name.clone(), ParamExpr::Const(f));
+                            }
+                            Ok(())
+                        }
+                        ClassicalInit::Measure(_) => Err(self.err(
+                            "E004",
+                            "measurement result can only initialize a 'bit' or 'bit[N]' declaration",
+                            span,
+                            None,
+                        )),
+                    }
+                } else if is_const {
+                    Err(self.err(
+                        "E004",
+                        format!("'const' declaration '{}' requires an initializer", name.name),
+                        span,
+                        None,
+                    ))
+                } else {
+                    Ok(())
+                }
+            }
+        }
+    }
+
+    fn resolve_decl_width(&self, ty: &TypeSpec, label: &str) -> Result<u32, Diagnostic> {
+        let Some(expr) = &ty.designator else {
+            return Ok(1);
+        };
+        let n = self.eval_const_i64(expr, &format!("{label} register size"))?;
+        if n <= 0 {
+            return Err(self.err(
+                "E003",
+                format!("{label} register width must be positive, got {n}"),
+                expr.span(),
+                None,
+            ));
+        }
+        u32::try_from(n).map_err(|_| {
+            self.err(
+                "E007",
+                format!("{label} register width {n} overflows u32"),
+                expr.span(),
+                None,
+            )
+        })
+    }
+
+    fn emit_measurements(
+        &mut self,
+        qubits: &[QubitId],
+        clbits: Option<&[ClbitId]>,
+        span: SourceSpan,
+        out: &mut Vec<Instruction>,
+    ) -> Result<(), Diagnostic> {
+        if let Some(cs) = clbits {
+            if qubits.len() != cs.len() {
+                return Err(self.err(
+                    "E005",
+                    format!(
+                        "measurement broadcast mismatch: {} qubits measured into {} classical bits",
+                        qubits.len(),
+                        cs.len()
+                    ),
+                    span,
+                    None,
+                ));
+            }
+            for (&q, &c) in qubits.iter().zip(cs.iter()) {
+                self.push_instr(
+                    out,
+                    Instruction::Measure {
+                        qubit: q,
+                        clbit: Some(c),
+                        span,
+                    },
+                    span,
+                )?;
+            }
+        } else {
+            for &q in qubits {
+                self.push_instr(
+                    out,
+                    Instruction::Measure {
+                        qubit: q,
+                        clbit: None,
+                        span,
+                    },
+                    span,
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    fn lower_for_stmt(
+        &mut self,
+        var_name: &Ident,
+        iterable: &ForIterable,
+        body: &[Stmt],
+        span: SourceSpan,
+        out: &mut Vec<Instruction>,
+    ) -> Result<(), Diagnostic> {
+        let values = self.eval_for_iterable(iterable, span)?;
+        let prev_const = self.const_env.get(&var_name.name).copied();
+        let prev_param = self.param_env.get(&var_name.name).cloned();
+
+        for val in values {
+            self.const_env.insert(var_name.name.clone(), val);
+            if let Some(f) = val.as_f64() {
+                self.param_env
+                    .insert(var_name.name.clone(), ParamExpr::Const(f));
+            }
+            for s in body {
+                self.lower_stmt(s, out)?;
+            }
+        }
+
+        match prev_const {
+            Some(old) => {
+                self.const_env.insert(var_name.name.clone(), old);
+            }
+            None => {
+                self.const_env.remove(&var_name.name);
+            }
+        }
+        match prev_param {
+            Some(old) => {
+                self.param_env.insert(var_name.name.clone(), old);
+            }
+            None => {
+                self.param_env.remove(&var_name.name);
+            }
+        }
+        Ok(())
+    }
+
+    fn eval_for_iterable(
+        &self,
+        iterable: &ForIterable,
+        span: SourceSpan,
+    ) -> Result<Vec<ConstVal>, Diagnostic> {
+        match iterable {
+            ForIterable::Range(range) => {
+                let start = match &range.start {
+                    Some(e) => self.eval_const_i64(e, "for-loop range start")?,
+                    None => 0,
+                };
+                let step = match &range.step {
+                    Some(e) => self.eval_const_i64(e, "for-loop range step")?,
+                    None => 1,
+                };
+                let stop_expr = range.stop.as_ref().ok_or_else(|| {
+                    self.err(
+                        "E006",
+                        "for-loop range requires an explicit stop bound",
+                        range.span,
+                        None,
+                    )
+                })?;
+                let stop = self.eval_const_i64(stop_expr, "for-loop range stop")?;
+
+                if step == 0 {
+                    return Err(self.err(
+                        "E006",
+                        "for-loop range step cannot be 0",
+                        range.span,
+                        None,
+                    ));
+                }
+
+                let mut vals = Vec::new();
+                let mut cur = start;
+                if step > 0 {
+                    while cur <= stop {
+                        if vals.len() >= self.limits.max_loop_iterations {
+                            return Err(self.err(
+                                "E007",
+                                format!(
+                                    "for-loop exceeded max_loop_iterations ({})",
+                                    self.limits.max_loop_iterations
+                                ),
+                                range.span,
+                                None,
+                            ));
+                        }
+                        vals.push(ConstVal::Int(cur));
+                        match cur.checked_add(step) {
+                            Some(next) => cur = next,
+                            None => break,
+                        }
+                    }
+                } else {
+                    while cur >= stop {
+                        if vals.len() >= self.limits.max_loop_iterations {
+                            return Err(self.err(
+                                "E007",
+                                format!(
+                                    "for-loop exceeded max_loop_iterations ({})",
+                                    self.limits.max_loop_iterations
+                                ),
+                                range.span,
+                                None,
+                            ));
+                        }
+                        vals.push(ConstVal::Int(cur));
+                        match cur.checked_add(step) {
+                            Some(next) => cur = next,
+                            None => break,
+                        }
+                    }
+                }
+                Ok(vals)
+            }
+            ForIterable::Set(items) => {
+                if items.len() > self.limits.max_loop_iterations {
+                    return Err(self.err(
+                        "E007",
+                        format!(
+                            "set literal length {} exceeds max_loop_iterations ({})",
+                            items.len(),
+                            self.limits.max_loop_iterations
+                        ),
+                        span,
+                        None,
+                    ));
+                }
+                items.iter().map(|e| self.eval_const_val(e)).collect()
+            }
+            ForIterable::Expr(e) => Err(self.err(
+                "E006",
+                "for-loop iterable must be a range '[start:stop]' or discrete set '{...}'",
+                e.span(),
+                None,
+            )),
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Gate Calls & Complete Modifier Algebra
+    // -------------------------------------------------------------------------
+
+    fn extract_modifiers(&self, mod_nodes: &[ModifierNode]) -> Result<GateModifiers, Diagnostic> {
+        let mut mods = GateModifiers::default();
+        // Evaluate right-to-left (inside-out) so controls prepend in exact outer->inner wire order.
+        for node in mod_nodes.iter().rev() {
+            match &node.kind {
+                ModifierKind::Inv => {
+                    mods.adjoint = !mods.adjoint;
+                }
+                ModifierKind::Pow(expr) => {
+                    let k = self.eval_param_expr(expr)?;
+                    mods.power = ParamExpr::Mul(Box::new(mods.power), Box::new(k)).simplify();
+                }
+                ModifierKind::Ctrl(opt_e) => {
+                    let count = self.eval_ctrl_count(opt_e.as_ref(), node.span)?;
+                    let mut prefix = vec![ControlPolarity::Pos; count];
+                    prefix.extend(mods.controls);
+                    mods.controls = prefix;
+                }
+                ModifierKind::NegCtrl(opt_e) => {
+                    let count = self.eval_ctrl_count(opt_e.as_ref(), node.span)?;
+                    let mut prefix = vec![ControlPolarity::Neg; count];
+                    prefix.extend(mods.controls);
+                    mods.controls = prefix;
+                }
+            }
+        }
+        Ok(mods)
+    }
+
+    fn eval_ctrl_count(&self, opt_expr: Option<&Expr>, span: SourceSpan) -> Result<usize, Diagnostic> {
+        let Some(expr) = opt_expr else {
+            return Ok(1);
+        };
+        let n = self.eval_const_i64(expr, "control modifier count")?;
+        if n <= 0 {
+            return Err(self.err(
+                "E006",
+                format!("control modifier count must be a positive integer, got {n}"),
+                span,
+                None,
+            ));
+        }
+        if n as usize > self.limits.max_qubits as usize {
+            return Err(self.err(
+                "E007",
+                format!("control count {n} exceeds max_qubits"),
+                span,
+                None,
+            ));
+        }
+        Ok(n as usize)
+    }
+
+    fn lower_gate_call(
+        &mut self,
+        mod_nodes: &[ModifierNode],
+        name: &Ident,
+        param_exprs: &[Expr],
+        qubit_ops: &[GateOperand],
+        span: SourceSpan,
+        out: &mut Vec<Instruction>,
+    ) -> Result<(), Diagnostic> {
+        let mods = self.extract_modifiers(mod_nodes)?;
+        let params: Vec<ParamExpr> = param_exprs
+            .iter()
+            .map(|p| self.eval_param_expr(p))
+            .collect::<Result<_, _>>()?;
+        let broadcast_calls = self.resolve_broadcast_operands(qubit_ops, span)?;
+
+        // Special internal `__gphase__` produced by `ctrl @ gphase(λ) a;`
+        if name.name == "__gphase__" {
+            if params.len() != 1 {
+                return Err(self.err("E004", "gphase expects 1 angle parameter", span, None));
+            }
+            let mut angle = ParamExpr::Mul(Box::new(params[0].clone()), Box::new(mods.power)).simplify();
+            if mods.adjoint {
+                angle = angle.negate();
+            }
+            for call_qubits in broadcast_calls {
+                if call_qubits.len() != mods.controls.len() {
+                    return Err(self.err(
+                        "E004",
+                        format!(
+                            "controlled gphase expected {} control qubits, got {}",
+                            mods.controls.len(),
+                            call_qubits.len()
+                        ),
+                        span,
+                        None,
+                    ));
+                }
+                self.emit_promoted_gphase(&angle, &call_qubits, &mods.controls, span, out)?;
+            }
+            return Ok(());
+        }
+
+        // 1. User-defined composite `gate` declaration -> recursive inlining with modifier algebra
+        if let Some(decl) = self.user_gates.get(&name.name).cloned() {
+            if params.len() != decl.params.len() {
+                return Err(self.err(
+                    "E004",
+                    format!(
+                        "gate '{}' expects {} angle parameter(s), got {}",
+                        name.name,
+                        decl.params.len(),
+                        params.len()
+                    ),
+                    span,
+                    None,
+                ));
+            }
+            let expected_qubits = mods.controls.len() + decl.qubits.len();
+            for call_qubits in &broadcast_calls {
+                if call_qubits.len() != expected_qubits {
+                    return Err(self.err(
+                        "E004",
+                        format!(
+                            "gate '{}' (with {} control(s)) expects {} qubit operand(s), got {}",
+                            name.name,
+                            mods.controls.len(),
+                            expected_qubits,
+                            call_qubits.len()
+                        ),
+                        span,
+                        None,
+                    ));
+                }
+            }
+
+            if self.call_stack.contains(&name.name) {
+                return Err(self.err(
+                    "E006",
+                    format!("recursive gate call detected for '{}'", name.name),
+                    span,
+                    None,
+                ));
+            }
+            if self.call_stack.len() >= self.limits.max_inline_depth {
+                return Err(self.err(
+                    "E007",
+                    format!(
+                        "gate inlining depth exceeded max_inline_depth ({})",
+                        self.limits.max_inline_depth
+                    ),
+                    span,
+                    None,
+                ));
+            }
+
+            self.call_stack.push(name.name.clone());
+            let res = (|| {
+                for call_qubits in broadcast_calls {
+                    self.inline_user_gate(&name.name, &decl, &params, &call_qubits, &mods, span, out)?;
+                }
+                Ok(())
+            })();
+            self.call_stack.pop();
+            return res;
+        }
+
+        // 2. Atomic standard gate or calibrated/custom opaque gate
+        if let Some(opt_arity) = self.declared_atomic_gates.get(&name.name).copied() {
+            if let Some((exp_params, exp_targets)) = opt_arity {
+                if params.len() != exp_params {
+                    return Err(self.err(
+                        "E004",
+                        format!(
+                            "gate '{}' expects {exp_params} parameter(s), got {}",
+                            name.name,
+                            params.len()
+                        ),
+                        span,
+                        None,
+                    ));
+                }
+                let exp_qubits = mods.controls.len() + exp_targets;
+                for call_qubits in &broadcast_calls {
+                    if call_qubits.len() != exp_qubits {
+                        return Err(self.err(
+                            "E004",
+                            format!(
+                                "gate '{}' (with {} control(s)) expects {exp_qubits} qubit(s), got {}",
+                                name.name,
+                                mods.controls.len(),
+                                call_qubits.len()
+                            ),
+                            span,
+                            None,
+                        ));
+                    }
+                }
+            }
+        } else if !self.limits.allow_undeclared_gates {
+            let hint = if atomic_stdgate_arity(&name.name).is_some() {
+                Some("Add 'include \"stdgates.inc\";' at the top of the program.".to_string())
+            } else {
+                Some(
+                    "Declare the gate with 'gate', add a 'defcal', or enable CompileLimits::allow_undeclared_gates."
+                        .to_string(),
+                )
+            };
+            return Err(self.err(
+                "E004",
+                format!("unknown gate '{}'", name.name),
+                name.span,
+                hint,
+            ));
+        }
+
+        for qubits in broadcast_calls {
+            self.push_instr(
+                out,
+                Instruction::Gate {
+                    name: name.name.clone(),
+                    params: params.clone(),
+                    qubits,
+                    modifiers: mods.clone(),
+                    span,
+                },
+                span,
+            )?;
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn inline_user_gate(
+        &mut self,
+        gate_name: &str,
+        decl: &UserGateDecl,
+        actual_params: &[ParamExpr],
+        all_qubits: &[QubitId],
+        mods: &GateModifiers,
+        call_span: SourceSpan,
+        out: &mut Vec<Instruction>,
+    ) -> Result<(), Diagnostic> {
+        // Check `pow(k)` on composite user gate: must be an exact integer constant
+        let power_int: i64 = match mods.power.as_const() {
+            Some(f) if f.fract() == 0.0 && f >= (i64::MIN as f64) && f <= (i64::MAX as f64) => {
+                f as i64
+            }
+            _ => {
+                return Err(self.err(
+                    "E006",
+                    format!(
+                        "fractional or symbolic 'pow()' modifier on composite user-defined gate '{gate_name}' cannot be unrolled statically"
+                    ),
+                    call_span,
+                    Some("Apply fractional/symbolic 'pow()' directly to standard basis gates.".into()),
+                ));
+            }
+        };
+
+        if power_int == 0 {
+            return Ok(());
+        }
+
+        let reps = power_int.unsigned_abs() as usize;
+        if reps > self.limits.max_loop_iterations {
+            return Err(self.err(
+                "E007",
+                format!(
+                    "pow({power_int}) unrolling on gate '{gate_name}' exceeds max_loop_iterations ({})",
+                    self.limits.max_loop_iterations
+                ),
+                call_span,
+                None,
+            ));
+        }
+        let effective_adjoint = if power_int < 0 {
+            !mods.adjoint
+        } else {
+            mods.adjoint
+        };
+
+        let num_ctrls = mods.controls.len();
+        let (ctrl_qubits, target_qubits) = all_qubits.split_at(num_ctrls);
+
+        // Snapshot caller scopes
+        let saved_qubits = self.qubit_env.clone();
+        let saved_params = self.param_env.clone();
+        let saved_consts = self.const_env.clone();
+        let saved_gphase = self.global_phase.clone();
+        let saved_in_gate = self.in_gate_body;
+
+        self.qubit_env.clear();
+        for (formal_q, &actual_q) in decl.qubits.iter().zip(target_qubits.iter()) {
+            self.qubit_env.insert(formal_q.clone(), vec![actual_q]);
+        }
+        for (formal_p, actual_p) in decl.params.iter().zip(actual_params.iter()) {
+            self.param_env.insert(formal_p.clone(), actual_p.clone());
+            if let Some(c) = actual_p.as_const() {
+                self.const_env.insert(formal_p.clone(), ConstVal::Float(c));
+            } else {
+                self.const_env.remove(formal_p);
+            }
+        }
+        self.global_phase = ParamExpr::zero();
+        self.in_gate_body = true;
+
+        let mut body_instrs = Vec::new();
+        let lower_res = (|| {
+            for _ in 0..reps {
+                for s in &decl.body {
+                    self.lower_stmt(s, &mut body_instrs)?;
+                }
+            }
+            Ok(())
+        })();
+
+        let mut local_gphase = self.global_phase.clone();
+
+        // Restore caller scopes immediately
+        self.qubit_env = saved_qubits;
+        self.param_env = saved_params;
+        self.const_env = saved_consts;
+        self.global_phase = saved_gphase;
+        self.in_gate_body = saved_in_gate;
+
+        lower_res?;
+
+        // Apply `inv @`: reverse instruction order and invert every inner gate + gphase
+        if effective_adjoint {
+            local_gphase = local_gphase.negate();
+            invert_instruction_sequence(&mut body_instrs);
+        }
+
+        // Stamp call-site span on inlined instructions whose span came from an included file
+        for instr in &mut body_instrs {
+            stamp_call_span_if_included(instr, call_span);
+        }
+
+        // Apply `ctrl @` / `negctrl @`: prepend control wires & promote `local_gphase`
+        if !mods.controls.is_empty() {
+            for instr in &mut body_instrs {
+                if let Instruction::Gate {
+                    qubits, modifiers, ..
+                } = instr
+                {
+                    let mut new_qs = ctrl_qubits.to_vec();
+                    new_qs.append(qubits);
+                    *qubits = new_qs;
+
+                    let mut new_ctrls = mods.controls.clone();
+                    new_ctrls.append(&mut modifiers.controls);
+                    modifiers.controls = new_ctrls;
+                }
+            }
+            if !local_gphase.is_zero() {
+                self.emit_promoted_gphase(
+                    &local_gphase,
+                    ctrl_qubits,
+                    &mods.controls,
+                    call_span,
+                    &mut body_instrs,
+                )?;
+            }
+        } else if !local_gphase.is_zero() {
+            self.global_phase =
+                ParamExpr::Add(Box::new(self.global_phase.clone()), Box::new(local_gphase))
+                    .simplify();
+        }
+
+        out.extend(body_instrs);
+        Ok(())
+    }
+
+    /// Promotes a `gphase(α)` accumulated inside a controlled composite gate onto the control wires.
+    fn emit_promoted_gphase(
+        &mut self,
+        angle: &ParamExpr,
+        ctrl_qubits: &[QubitId],
+        polarities: &[ControlPolarity],
+        span: SourceSpan,
+        out: &mut Vec<Instruction>,
+    ) -> Result<(), Diagnostic> {
+        if angle.is_zero() || ctrl_qubits.is_empty() {
+            return Ok(());
+        }
+        let last_idx = ctrl_qubits.len() - 1;
+        let target_q = ctrl_qubits[last_idx];
+        let target_pol = polarities[last_idx];
+        let leading_ctrls = polarities[..last_idx].to_vec();
+
+        if target_pol == ControlPolarity::Neg {
+            self.push_instr(
+                out,
+                Instruction::Gate {
+                    name: "x".to_string(),
+                    params: vec![],
+                    qubits: vec![target_q],
+                    modifiers: GateModifiers::default(),
+                    span,
+                },
+                span,
+            )?;
+        }
+
+        self.push_instr(
+            out,
+            Instruction::Gate {
+                name: "p".to_string(),
+                params: vec![angle.clone()],
+                qubits: ctrl_qubits.to_vec(),
+                modifiers: GateModifiers {
+                    adjoint: false,
+                    power: ParamExpr::one(),
+                    controls: leading_ctrls,
+                },
+                span,
+            },
+            span,
+        )?;
+
+        if target_pol == ControlPolarity::Neg {
+            self.push_instr(
+                out,
+                Instruction::Gate {
+                    name: "x".to_string(),
+                    params: vec![],
+                    qubits: vec![target_q],
+                    modifiers: GateModifiers::default(),
+                    span,
+                },
+                span,
+            )?;
+        }
+        Ok(())
+    }
+
+    // -------------------------------------------------------------------------
+    // Operand, Slice & Broadcast Resolution
+    // -------------------------------------------------------------------------
+
+    fn resolve_broadcast_operands(
+        &mut self,
+        ops: &[GateOperand],
+        span: SourceSpan,
+    ) -> Result<Vec<Vec<QubitId>>, Diagnostic> {
+        let mut resolved = Vec::with_capacity(ops.len());
+        for op in ops {
+            resolved.push(self.resolve_gate_operand(op)?);
+        }
+
+        let mut broadcast_len = 1usize;
+        for qs in &resolved {
+            if qs.len() != 1 {
+                if broadcast_len == 1 {
+                    broadcast_len = qs.len();
+                } else if qs.len() != broadcast_len {
+                    return Err(self.err(
+                        "E005",
+                        format!(
+                            "register broadcast length mismatch: cannot broadcast lengths {broadcast_len} and {}",
+                            qs.len()
+                        ),
+                        span,
+                        Some("All non-scalar qubit operands in a gate call must have the same length.".into()),
+                    ));
+                }
+            }
+        }
+
+        let mut calls = Vec::with_capacity(broadcast_len);
+        for i in 0..broadcast_len {
+            let mut args = Vec::with_capacity(resolved.len());
+            for qs in &resolved {
+                args.push(if qs.len() == 1 { qs[0] } else { qs[i] });
+            }
+            calls.push(args);
+        }
+        Ok(calls)
+    }
+
+    fn resolve_gate_operand(&mut self, op: &GateOperand) -> Result<Vec<QubitId>, Diagnostic> {
+        match op {
+            GateOperand::Hardware { id, span } => {
+                let q = self.ensure_hardware_qubit(*id, *span)?;
+                Ok(vec![q])
+            }
+            GateOperand::Indexed {
+                name,
+                indices,
+                span,
+            } => {
+                let base = self.qubit_env.get(&name.name).cloned().ok_or_else(|| {
+                    self.err(
+                        "E004",
+                        format!("unbound qubit register or alias '{}'", name.name),
+                        name.span,
+                        None,
+                    )
+                })?;
+                let mut current = base;
+                for idx_item in indices {
+                    current = self.select_elements(&current, idx_item, *span, "qubit")?;
+                }
+                Ok(current)
+            }
+        }
+    }
+
+    fn resolve_clbit_target(&self, target: &IndexedTarget) -> Result<Vec<ClbitId>, Diagnostic> {
+        let base = self
+            .clbit_env
+            .get(&target.name.name)
+            .cloned()
+            .ok_or_else(|| {
+                self.err(
+                    "E004",
+                    format!("unbound classical bit register '{}'", target.name.name),
+                    target.name.span,
+                    None,
+                )
+            })?;
+        let mut current = base;
+        for idx_item in &target.indices {
+            current = self.select_elements(&current, idx_item, target.span, "classical bit")?;
+        }
+        Ok(current)
+    }
+
+    fn select_elements<T: Copy>(
+        &self,
+        elems: &[T],
+        item: &IndexItem,
+        span: SourceSpan,
+        kind_label: &str,
+    ) -> Result<Vec<T>, Diagnostic> {
+        let len_i64 = elems.len() as i64;
+        match item {
+            IndexItem::Single(expr) => {
+                let idx = self.eval_const_i64(expr, &format!("{kind_label} index"))?;
+                if idx < 0 || idx >= len_i64 {
+                    return Err(self.err(
+                        "E003",
+                        format!(
+                            "{kind_label} index {idx} out of bounds for register of length {}",
+                            elems.len()
+                        ),
+                        expr.span(),
+                        None,
+                    ));
+                }
+                Ok(vec![elems[idx as usize]])
+            }
+            IndexItem::Range(RangeExpr {
+                start,
+                step,
+                stop,
+                span: rspan,
+            }) => {
+                let step_val = match step {
+                    Some(e) => self.eval_const_i64(e, "slice step")?,
+                    None => 1,
+                };
+                if step_val == 0 {
+                    return Err(self.err("E006", "slice step cannot be 0", *rspan, None));
+                }
+                let start_val = match start {
+                    Some(e) => self.eval_const_i64(e, "slice start")?,
+                    None => {
+                        if step_val > 0 {
+                            0
+                        } else {
+                            len_i64 - 1
+                        }
+                    }
+                };
+                let stop_val = match stop {
+                    Some(e) => self.eval_const_i64(e, "slice stop")?,
+                    None => {
+                        if step_val > 0 {
+                            len_i64 - 1
+                        } else {
+                            0
+                        }
+                    }
+                };
+
+                let mut out = Vec::new();
+                let mut cur = start_val;
+                if step_val > 0 {
+                    while cur <= stop_val {
+                        if cur < 0 || cur >= len_i64 {
+                            return Err(self.err(
+                                "E003",
+                                format!(
+                                    "{kind_label} slice index {cur} out of bounds for register of length {}",
+                                    elems.len()
+                                ),
+                                *rspan,
+                                None,
+                            ));
+                        }
+                        out.push(elems[cur as usize]);
+                        cur += step_val;
+                    }
+                } else {
+                    while cur >= stop_val {
+                        if cur < 0 || cur >= len_i64 {
+                            return Err(self.err(
+                                "E003",
+                                format!(
+                                    "{kind_label} slice index {cur} out of bounds for register of length {}",
+                                    elems.len()
+                                ),
+                                *rspan,
+                                None,
+                            ));
+                        }
+                        out.push(elems[cur as usize]);
+                        cur += step_val;
+                    }
+                }
+                if out.is_empty() {
+                    return Err(self.err(
+                        "E003",
+                        format!("{kind_label} slice selected 0 elements"),
+                        span,
+                        None,
+                    ));
+                }
+                Ok(out)
+            }
+            IndexItem::Set(items) => {
+                let mut out = Vec::with_capacity(items.len());
+                for e in items {
+                    let idx = self.eval_const_i64(e, &format!("{kind_label} set index"))?;
+                    if idx < 0 || idx >= len_i64 {
+                        return Err(self.err(
+                            "E003",
+                            format!(
+                                "{kind_label} set index {idx} out of bounds for register of length {}",
+                                elems.len()
+                            ),
+                            e.span(),
+                            None,
+                        ));
+                    }
+                    out.push(elems[idx as usize]);
+                }
+                Ok(out)
+            }
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Classical Conditions (`if (...)`)
+    // -------------------------------------------------------------------------
+
+    fn resolve_classical_condition(&self, cond: &Expr) -> Result<ClassicalCondition, Diagnostic> {
+        match cond {
+            // `if (!c[0])`
+            Expr::Unary {
+                op: UnaryOp::LogNot | UnaryOp::BitNot,
+                operand,
+                ..
+            } => {
+                let inner = self.resolve_classical_condition(operand)?;
+                match inner {
+                    ClassicalCondition::BitEq { clbit, expected } => Ok(ClassicalCondition::BitEq {
+                        clbit,
+                        expected: !expected,
+                    }),
+                    ClassicalCondition::RegEq {
+                        clbits, expected, ..
+                    } if clbits.len() == 1 && expected <= 1 => Ok(ClassicalCondition::BitEq {
+                        clbit: clbits[0],
+                        expected: expected == 0,
+                    }),
+                    _ => Err(self.err(
+                        "E006",
+                        "negated multi-bit register condition requires explicit equality 'c == val'",
+                        cond.span(),
+                        None,
+                    )),
+                }
+            }
+
+            // `if (c[0] == 1)`, `if (c[0] != 0)`, `if (c == 3)`
+            Expr::Binary {
+                op: op @ (BinaryOp::Eq | BinaryOp::Ne),
+                lhs,
+                rhs,
+                span,
+            } => {
+                let (clbit_side, val_side) = if self.looks_like_clbit_expr(lhs) {
+                    (lhs.as_ref(), rhs.as_ref())
+                } else if self.looks_like_clbit_expr(rhs) {
+                    (rhs.as_ref(), lhs.as_ref())
+                } else {
+                    return Err(self.err(
+                        "E004",
+                        "expected classical bit or register in 'if' condition",
+                        *span,
+                        None,
+                    ));
+                };
+
+                let (reg_name, clbits) = self.extract_clbits_from_expr(clbit_side)?;
+                let rhs_int = match self.eval_const_val(val_side)? {
+                    ConstVal::Int(i) => i,
+                    ConstVal::Bool(b) => i64::from(b),
+                    ConstVal::Float(_) => {
+                        return Err(self.err(
+                            "E004",
+                            "cannot compare classical bit register against a floating-point number",
+                            val_side.span(),
+                            None,
+                        ))
+                    }
+                };
+
+                if rhs_int < 0 {
+                    return Err(self.err(
+                        "E004",
+                        format!("classical register comparison value cannot be negative ({rhs_int})"),
+                        val_side.span(),
+                        None,
+                    ));
+                }
+
+                if clbits.len() == 1 {
+                    if rhs_int > 1 {
+                        return Err(self.err(
+                            "E004",
+                            format!("single bit cannot equal {rhs_int} (expected 0 or 1)"),
+                            val_side.span(),
+                            None,
+                        ));
+                    }
+                    let mut expected = rhs_int == 1;
+                    if *op == BinaryOp::Ne {
+                        expected = !expected;
+                    }
+                    Ok(ClassicalCondition::BitEq {
+                        clbit: clbits[0],
+                        expected,
+                    })
+                } else {
+                    if *op == BinaryOp::Ne {
+                        return Err(self.err(
+                            "E006",
+                            "multi-bit register '!=' condition is not supported in v0.1; use '==' with else",
+                            *span,
+                            None,
+                        ));
+                    }
+                    Ok(ClassicalCondition::RegEq {
+                        reg_name,
+                        clbits,
+                        expected: rhs_int as u64,
+                    })
+                }
+            }
+
+            // Bare `if (c[0])` or `if (single_bit_c)`
+            _ => {
+                let (reg_name, clbits) = self.extract_clbits_from_expr(cond)?;
+                if clbits.len() == 1 {
+                    Ok(ClassicalCondition::BitEq {
+                        clbit: clbits[0],
+                        expected: true,
+                    })
+                } else {
+                    Err(self.err(
+                        "E004",
+                        format!(
+                            "multi-bit register '{reg_name}' (length {}) in 'if' requires an explicit comparison such as 'if ({reg_name} == 1)'",
+                            clbits.len()
+                        ),
+                        cond.span(),
+                        None,
+                    ))
+                }
+            }
+        }
+    }
+
+    fn looks_like_clbit_expr(&self, expr: &Expr) -> bool {
+        match expr {
+            Expr::Ident(id) => self.clbit_env.contains_key(&id.name),
+            Expr::Index { target, .. } => self.looks_like_clbit_expr(target),
+            _ => false,
+        }
+    }
+
+    fn extract_clbits_from_expr(&self, expr: &Expr) -> Result<(String, Vec<ClbitId>), Diagnostic> {
+        match expr {
+            Expr::Ident(id) => {
+                let clbits = self.clbit_env.get(&id.name).cloned().ok_or_else(|| {
+                    self.err(
+                        "E004",
+                        format!("unbound classical bit register '{}' in condition", id.name),
+                        id.span,
+                        None,
+                    )
+                })?;
+                Ok((id.name.clone(), clbits))
+            }
+            Expr::Index {
+                target,
+                index,
+                span,
+            } => {
+                let (name, base) = self.extract_clbits_from_expr(target)?;
+                let sub = self.select_elements(&base, index, *span, "classical bit")?;
+                Ok((name, sub))
+            }
+            _ => Err(self.err(
+                "E006",
+                "unsupported classical condition expression",
+                expr.span(),
+                Some("Use 'if (c[0])', 'if (c[0] == 0)', or 'if (c == 3)'.".into()),
+            )),
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Expression Evaluators (`ConstVal` vs `ParamExpr` vs `Duration`)
+    // -------------------------------------------------------------------------
+
+    fn eval_const_i64(&self, expr: &Expr, purpose: &str) -> Result<i64, Diagnostic> {
+        match self.eval_const_val(expr)? {
+            ConstVal::Int(i) => Ok(i),
+            ConstVal::Float(f) => Err(self.err(
+                "E003",
+                format!("{purpose} must be an integer constant, found float {f}"),
+                expr.span(),
+                None,
+            )),
+            ConstVal::Bool(b) => Err(self.err(
+                "E003",
+                format!("{purpose} must be an integer constant, found boolean {b}"),
+                expr.span(),
+                None,
+            )),
+        }
+    }
+
+    fn eval_const_val(&self, expr: &Expr) -> Result<ConstVal, Diagnostic> {
+        match expr {
+            Expr::IntLit { value, .. } => Ok(ConstVal::Int(*value)),
+            Expr::FloatLit { value, .. } => Ok(ConstVal::Float(*value)),
+            Expr::BoolLit { value, .. } => Ok(ConstVal::Bool(*value)),
+            Expr::Ident(id) => {
+                if let Some(&val) = self.const_env.get(&id.name) {
+                    return Ok(val);
+                }
+                match id.name.as_str() {
+                    "pi" | "π" => Ok(ConstVal::Float(std::f64::consts::PI)),
+                    "tau" | "τ" => Ok(ConstVal::Float(std::f64::consts::TAU)),
+                    "euler" | "ℇ" => Ok(ConstVal::Float(std::f64::consts::E)),
+                    other if self.input_names.contains(other) => Err(self.err(
+                        "E006",
+                        format!(
+                            "symbolic 'input' parameter '{other}' cannot be used where a compile-time constant is required"
+                        ),
+                        id.span,
+                        None,
+                    )),
+                    other => Err(self.err(
+                        "E004",
+                        format!("unbound constant identifier '{other}'"),
+                        id.span,
+                        None,
+                    )),
+                }
+            }
+            Expr::Unary { op, operand, span } => {
+                let v = self.eval_const_val(operand)?;
+                match (op, v) {
+                    (UnaryOp::Pos, x) => Ok(x),
+                    (UnaryOp::Neg, ConstVal::Int(i)) => Ok(ConstVal::Int(-i)),
+                    (UnaryOp::Neg, ConstVal::Float(f)) => Ok(ConstVal::Float(-f)),
+                    (UnaryOp::LogNot, ConstVal::Bool(b)) => Ok(ConstVal::Bool(!b)),
+                    (UnaryOp::BitNot, ConstVal::Int(i)) => Ok(ConstVal::Int(!i)),
+                    _ => Err(self.err(
+                        "E004",
+                        format!("invalid unary operator {op:?} for operand"),
+                        *span,
+                        None,
+                    )),
+                }
+            }
+            Expr::Binary { op, lhs, rhs, span } => {
+                let l = self.eval_const_val(lhs)?;
+                let r = self.eval_const_val(rhs)?;
+                match (l, r) {
+                    (ConstVal::Int(a), ConstVal::Int(b)) => match op {
+                        BinaryOp::Add => Ok(ConstVal::Int(a.wrapping_add(b))),
+                        BinaryOp::Sub => Ok(ConstVal::Int(a.wrapping_sub(b))),
+                        BinaryOp::Mul => Ok(ConstVal::Int(a.wrapping_mul(b))),
+                        BinaryOp::Div => {
+                            if b == 0 {
+                                Err(self.err("E006", "division by zero", *span, None))
+                            } else {
+                                Ok(ConstVal::Int(a / b))
+                            }
+                        }
+                        BinaryOp::Rem => {
+                            if b == 0 {
+                                Err(self.err("E006", "modulo by zero", *span, None))
+                            } else {
+                                Ok(ConstVal::Int(a % b))
+                            }
+                        }
+                        BinaryOp::Pow => {
+                            if b >= 0 {
+                                Ok(ConstVal::Int(a.wrapping_pow(b as u32)))
+                            } else {
+                                Ok(ConstVal::Float((a as f64).powi(b as i32)))
+                            }
+                        }
+                        BinaryOp::BitAnd => Ok(ConstVal::Int(a & b)),
+                        BinaryOp::BitOr => Ok(ConstVal::Int(a | b)),
+                        BinaryOp::BitXor => Ok(ConstVal::Int(a ^ b)),
+                        BinaryOp::Shl => Ok(ConstVal::Int(a.wrapping_shl(b as u32))),
+                        BinaryOp::Shr => Ok(ConstVal::Int(a.wrapping_shr(b as u32))),
+                        BinaryOp::Eq => Ok(ConstVal::Bool(a == b)),
+                        BinaryOp::Ne => Ok(ConstVal::Bool(a != b)),
+                        BinaryOp::Lt => Ok(ConstVal::Bool(a < b)),
+                        BinaryOp::Le => Ok(ConstVal::Bool(a <= b)),
+                        BinaryOp::Gt => Ok(ConstVal::Bool(a > b)),
+                        BinaryOp::Ge => Ok(ConstVal::Bool(a >= b)),
+                        _ => Err(self.err("E004", "invalid integer binary operator", *span, None)),
+                    },
+                    (a, b) if a.as_f64().is_some() && b.as_f64().is_some() => {
+                        let x = a.as_f64().unwrap();
+                        let y = b.as_f64().unwrap();
+                        match op {
+                            BinaryOp::Add => Ok(ConstVal::Float(x + y)),
+                            BinaryOp::Sub => Ok(ConstVal::Float(x - y)),
+                            BinaryOp::Mul => Ok(ConstVal::Float(x * y)),
+                            BinaryOp::Div => {
+                                if y == 0.0 {
+                                    Err(self.err("E006", "division by zero", *span, None))
+                                } else {
+                                    Ok(ConstVal::Float(x / y))
+                                }
+                            }
+                            BinaryOp::Pow => Ok(ConstVal::Float(x.powf(y))),
+                            BinaryOp::Eq => Ok(ConstVal::Bool((x - y).abs() < f64::EPSILON)),
+                            BinaryOp::Ne => Ok(ConstVal::Bool((x - y).abs() >= f64::EPSILON)),
+                            BinaryOp::Lt => Ok(ConstVal::Bool(x < y)),
+                            BinaryOp::Le => Ok(ConstVal::Bool(x <= y)),
+                            BinaryOp::Gt => Ok(ConstVal::Bool(x > y)),
+                            BinaryOp::Ge => Ok(ConstVal::Bool(x >= y)),
+                            _ => Err(self.err("E004", "invalid float binary operator", *span, None)),
+                        }
+                    }
+                    (ConstVal::Bool(a), ConstVal::Bool(b)) => match op {
+                        BinaryOp::LogAnd => Ok(ConstVal::Bool(a && b)),
+                        BinaryOp::LogOr => Ok(ConstVal::Bool(a || b)),
+                        BinaryOp::Eq => Ok(ConstVal::Bool(a == b)),
+                        BinaryOp::Ne => Ok(ConstVal::Bool(a != b)),
+                        _ => Err(self.err("E004", "invalid boolean binary operator", *span, None)),
+                    },
+                    _ => Err(self.err(
+                        "E004",
+                        "mismatched operand types in binary expression",
+                        *span,
+                        None,
+                    )),
+                }
+            }
+            Expr::Call { callee, args, span } => {
+                let val = self.eval_math_intrinsic(&callee.name, args, *span)?;
+                Ok(ConstVal::Float(val))
+            }
+            other => Err(self.err(
+                "E006",
+                "expression cannot be evaluated as a compile-time constant",
+                other.span(),
+                None,
+            )),
+        }
+    }
+
+    fn eval_param_expr(&self, expr: &Expr) -> Result<ParamExpr, Diagnostic> {
+        let raw = match expr {
+            Expr::IntLit { value, .. } => ParamExpr::Const(*value as f64),
+            Expr::FloatLit { value, .. } => ParamExpr::Const(*value),
+            Expr::Ident(id) => {
+                if let Some(bound) = self.param_env.get(&id.name) {
+                    bound.clone()
+                } else if let Some(cv) = self.const_env.get(&id.name).and_then(|c| c.as_f64()) {
+                    ParamExpr::Const(cv)
+                } else if self.input_names.contains(&id.name) {
+                    ParamExpr::Symbol(id.name.clone())
+                } else {
+                    match id.name.as_str() {
+                        "pi" | "π" => ParamExpr::Const(std::f64::consts::PI),
+                        "tau" | "τ" => ParamExpr::Const(std::f64::consts::TAU),
+                        "euler" | "ℇ" => ParamExpr::Const(std::f64::consts::E),
+                        other => {
+                            return Err(self.err(
+                                "E004",
+                                format!("unbound gate parameter '{other}'"),
+                                id.span,
+                                None,
+                            ))
+                        }
+                    }
+                }
+            }
+            Expr::Unary { op, operand, span } => {
+                let inner = self.eval_param_expr(operand)?;
+                match op {
+                    UnaryOp::Pos => inner,
+                    UnaryOp::Neg => ParamExpr::Neg(Box::new(inner)),
+                    _ => {
+                        return Err(self.err(
+                            "E004",
+                            format!("unsupported unary operator {op:?} in angle expression"),
+                            *span,
+                            None,
+                        ))
+                    }
+                }
+            }
+            Expr::Binary { op, lhs, rhs, span } => {
+                // Note: if both operands are integer constants with integer division (e.g. `1 / 2` in angle context),
+                // OpenQASM 3 angle expressions use real floating-point division (`pi / 2`, `1 / 2` inside float/angle params).
+                let l = Box::new(self.eval_param_expr(lhs)?);
+                let r = Box::new(self.eval_param_expr(rhs)?);
+                match op {
+                    BinaryOp::Add => ParamExpr::Add(l, r),
+                    BinaryOp::Sub => ParamExpr::Sub(l, r),
+                    BinaryOp::Mul => ParamExpr::Mul(l, r),
+                    BinaryOp::Div => {
+                        if r.is_zero() {
+                            return Err(self.err("E006", "division by zero in parameter expression", *span, None));
+                        }
+                        ParamExpr::Div(l, r)
+                    }
+                    BinaryOp::Pow => ParamExpr::Pow(l, r),
+                    _ => {
+                        return Err(self.err(
+                            "E006",
+                            format!("unsupported operator {op:?} in angle parameter expression"),
+                            *span,
+                            None,
+                        ))
+                    }
+                }
+            }
+            Expr::Call { callee, args, span } => {
+                let val = self.eval_math_intrinsic(&callee.name, args, *span)?;
+                ParamExpr::Const(val)
+            }
+            other => {
+                return Err(self.err(
+                    "E006",
+                    "unsupported parameter expression",
+                    other.span(),
+                    None,
+                ))
+            }
+        };
+        Ok(raw.simplify())
+    }
+
+    fn eval_math_intrinsic(
+        &self,
+        name: &str,
+        args: &[Expr],
+        span: SourceSpan,
+    ) -> Result<f64, Diagnostic> {
+        if args.len() != 1 {
+            return Err(self.err(
+                "E004",
+                format!("math function '{name}' expects 1 argument, got {}", args.len()),
+                span,
+                None,
+            ));
+        }
+        let arg = self.eval_param_expr(&args[0])?;
+        let Some(x) = arg.as_const() else {
+            return Err(self.err(
+                "E006",
+                format!("math intrinsic '{name}' currently requires a constant argument"),
+                span,
+                None,
+            ));
+        };
+        let res = match name {
+            "sin" => x.sin(),
+            "cos" => x.cos(),
+            "tan" => x.tan(),
+            "asin" | "arcsin" => x.asin(),
+            "acos" | "arccos" => x.acos(),
+            "atan" | "arctan" => x.atan(),
+            "exp" => x.exp(),
+            "ln" | "log" => x.ln(),
+            "sqrt" => x.sqrt(),
+            _ => {
+                return Err(self.err(
+                    "E004",
+                    format!("unknown function '{name}'"),
+                    span,
+                    None,
+                ))
+            }
+        };
+        Ok(res)
+    }
+
+    fn eval_duration_expr(&self, expr: &Expr) -> Result<Duration, Diagnostic> {
+        match expr {
+            Expr::DurationLit { value, unit, .. } => Ok(Duration {
+                value: ParamExpr::Const(*value),
+                unit: (*unit).into(),
+            }),
+            Expr::Binary {
+                op: op @ (BinaryOp::Mul | BinaryOp::Div),
+                lhs,
+                rhs,
+                span,
+            } => {
+                // Support `2 * 100ns`, `theta * 10dt`, `100ns / 2`
+                if let Ok(dur) = self.eval_duration_expr(lhs) {
+                    let scale = self.eval_param_expr(rhs)?;
+                    let value = match op {
+                        BinaryOp::Mul => ParamExpr::Mul(Box::new(dur.value), Box::new(scale)),
+                        BinaryOp::Div => {
+                            if scale.is_zero() {
+                                return Err(self.err("E006", "division by zero in duration", *span, None));
+                            }
+                            ParamExpr::Div(Box::new(dur.value), Box::new(scale))
+                        }
+                        _ => unreachable!(),
+                    }
+                    .simplify();
+                    Ok(Duration {
+                        value,
+                        unit: dur.unit,
+                    })
+                } else if *op == BinaryOp::Mul {
+                    let scale = self.eval_param_expr(lhs)?;
+                    let dur = self.eval_duration_expr(rhs)?;
+                    Ok(Duration {
+                        value: ParamExpr::Mul(Box::new(scale), Box::new(dur.value)).simplify(),
+                        unit: dur.unit,
+                    })
+                } else {
+                    Err(self.err("E004", "invalid duration expression", *span, None))
+                }
+            }
+            other => Err(self.err(
+                "E004",
+                "expected duration with explicit time unit (e.g. '100ns' or '50dt')",
+                other.span(),
+                None,
+            )),
+        }
+    }
+}
+
+fn invert_instruction_sequence(instrs: &mut [Instruction]) {
+    instrs.reverse();
+    for instr in instrs {
+        if let Instruction::Gate { modifiers, .. } = instr {
+            modifiers.adjoint = !modifiers.adjoint;
+        }
+    }
+}
+
+fn stamp_call_span_if_included(instr: &mut Instruction, call_span: SourceSpan) {
+    match instr {
+        Instruction::Gate { span, .. }
+        | Instruction::Measure { span, .. }
+        | Instruction::Reset { span, .. }
+        | Instruction::Barrier { span, .. }
+        | Instruction::Delay { span, .. }
+        | Instruction::DefcalStub { span, .. } => {
+            if span.file_id.0 != 0 {
+                *span = call_span;
+            }
+        }
+        Instruction::IfElse {
+            then_body,
+            else_body,
+            span,
+            ..
+        } => {
+            if span.file_id.0 != 0 {
+                *span = call_span;
+            }
+            for s in then_body {
+                stamp_call_span_if_included(s, call_span);
+            }
+            for s in else_body {
+                stamp_call_span_if_included(s, call_span);
+            }
+        }
+    }
+}
