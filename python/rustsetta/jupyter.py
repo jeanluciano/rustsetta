@@ -12,7 +12,7 @@ Usage in a Jupyter notebook::
     cx q[0], q[1];
 
 The magic lints the cell, and on success renders the circuit with the requested
-backend (``cirq`` by default, or ``qiskit``). Diagnostics are printed with exact
+backend (``qiskit`` by default, or ``cirq``). Diagnostics are printed with exact
 ``(line, col)`` caret annotations before any exception is raised.
 """
 
@@ -31,7 +31,7 @@ def _register_magics(shell) -> None:
 
         Lints and renders an OpenQASM 3.0 cell.
         """
-        backend = "cirq"
+        backend = "qiskit"
         show = True
         for token in (line or "").split():
             if token.startswith("--backend="):
@@ -48,14 +48,14 @@ def _register_magics(shell) -> None:
         if not show:
             return
 
-        if backend == "qiskit":
-            from .qiskit_builder import build_qiskit_circuit
-
-            print(build_qiskit_circuit(cell))
-        else:
+        if backend == "cirq":
             from .cirq_builder import build_cirq_circuit
 
             print(build_cirq_circuit(cell))
+        else:
+            from .qiskit_builder import build_qiskit_circuit
+
+            print(build_qiskit_circuit(cell))
 
     shell.register_magic_function(qasm3_magic, magic_name="qasm3", magic_kind="cell")
 
