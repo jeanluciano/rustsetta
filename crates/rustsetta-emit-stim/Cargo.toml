@@ -1,0 +1,10 @@
+[package]
+name = "rustsetta-emit-stim"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Clifford CircuitIr to Stim ASCII circuit emitter"
+
+[dependencies]
+rustsetta-ir.workspace = true
+thiserror.workspace = true
