@@ -6,7 +6,7 @@ build-backend = "maturin"
 name = "rustsetta"
 version = "0.1.0"
 description = "Pure-Rust OpenQASM 3.0 parser, pre-flight linter, and Qiskit/Cirq IR bridge"
-readme = "plan.md"
+readme = "README.md"
 requires-python = ">=3.10"
 license = { text = "MIT" }
 dependencies = []
