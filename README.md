@@ -49,7 +49,7 @@ analysis, and target serialization in pure Rust:
 
 ```toml
 [dependencies]
-rustsetta-ir = { git = "https://github.com/jean/rustsetta" }
+rustsetta-ir = { git = "https://github.com/jeanluciano/rustsetta" }
 ```
 
 ```rust

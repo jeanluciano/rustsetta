@@ -17,7 +17,7 @@ default-members = [
 version = "0.1.0"
 edition = "2021"
 license = "MIT"
-repository = "https://github.com/jean/rustsetta"
+repository = "https://github.com/jeanluciano/rustsetta"
 
 [workspace.dependencies]
 serde = { version = "1.0", features = ["derive"] }
