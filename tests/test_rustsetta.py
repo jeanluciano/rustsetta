@@ -1,0 +1,437 @@
+"""End-to-end tests for the rustsetta Python package.
+
+Covers: lint diagnostics, IR compilation, Cirq JSON emission, cross-framework
+circuit building (Cirq + Qiskit), unitary equivalence, and error paths.
+"""
+
+import numpy as np
+import pytest
+
+import rustsetta
+
+
+# ---------------------------------------------------------------------------
+# Lint
+# ---------------------------------------------------------------------------
+
+def test_lint_clean_circuit_has_no_errors():
+    report = rustsetta.lint(
+        'OPENQASM 3.0;\ninclude "stdgates.inc";\nqubit[2] q;\nh q[0];\ncx q[0], q[1];\n'
+    )
+    assert not report["has_errors"]
+
+
+def test_lint_catches_qubit_aliasing():
+    report = rustsetta.lint(
+        'OPENQASM 3.0;\ninclude "stdgates.inc";\nqubit[2] q;\nlet a = q[0];\ncx a, q[0];\n'
+    )
+    assert report["has_errors"]
+    codes = [d["code"] for d in report["diagnostics"]]
+    assert "E002" in codes
+
+
+def test_lint_catches_broadcast_mismatch():
+    report = rustsetta.lint(
+        'OPENQASM 3.0;\ninclude "stdgates.inc";\nqubit[2] a;\nqubit[3] b;\ncx a, b;\n'
+    )
+    assert report["has_errors"]
+    codes = [d["code"] for d in report["diagnostics"]]
+    assert "E005" in codes
+
+
+def test_lint_basis_gate_warning():
+    report = rustsetta.lint(
+        'OPENQASM 3.0;\ninclude "stdgates.inc";\nqubit[1] q;\nh q;\n',
+        basis_gates=["cx", "rz"],
+    )
+    codes = [d["code"] for d in report["diagnostics"]]
+    assert "W001" in codes
+
+
+def test_lint_syntax_error():
+    report = rustsetta.lint("OPENQASM 3.0;\nqubit[2] q;\nh q[0\n")
+    assert report["has_errors"]
+    codes = [d["code"] for d in report["diagnostics"]]
+    assert "E001" in codes
+
+
+# ---------------------------------------------------------------------------
+# Compile -> IR
+# ---------------------------------------------------------------------------
+
+def test_compile_bell_state():
+    ir = rustsetta.compile(
+        'OPENQASM 3.0;\ninclude "stdgates.inc";\nqubit[2] q;\nh q[0];\ncx q[0], q[1];\n'
+    )
+    assert ir["num_qubits"] == 2
+    assert len(ir["instructions"]) == 2
+    assert ir["qregs"][0]["name"] == "q"
+
+
+def test_compile_rejects_negative_index():
+    with pytest.raises(rustsetta.QasmError):
+        rustsetta.compile(
+            'OPENQASM 3.0;\ninclude "stdgates.inc";\nqubit[3] q;\nh q[-1];\n'
+        )
+
+
+def test_compile_input_params():
+    ir = rustsetta.compile(
+        'OPENQASM 3.0;\ninclude "stdgates.inc";\ninput float[64] theta;\nqubit[1] q;\nrz(theta) q;\n'
+    )
+    assert len(ir["input_params"]) == 1
+    assert ir["input_params"][0]["name"] == "theta"
+
+
+# ---------------------------------------------------------------------------
+# Cirq JSON emission
+# ---------------------------------------------------------------------------
+
+def test_to_cirq_json_structure():
+    import json
+
+    text = rustsetta.to_cirq_json(
+        'OPENQASM 3.0;\ninclude "stdgates.inc";\nqubit[2] q;\nh q[0];\ncx q[0], q[1];\n'
+    )
+    parsed = json.loads(text)
+    assert parsed["cirq_type"] == "Circuit"
+    assert len(parsed["moments"]) == 2
+
+
+def test_to_cirq_json_rejects_dt():
+    with pytest.raises(rustsetta.QasmError):
+        rustsetta.to_cirq_json(
+            'OPENQASM 3.0;\ninclude "stdgates.inc";\nqubit[1] q;\ndelay[100dt] q;\n'
+        )
+
+
+# ---------------------------------------------------------------------------
+# Cirq builder + unitary equivalence
+# ---------------------------------------------------------------------------
+
+def _cirq_unitary(qasm):
+    import cirq
+
+    circ = rustsetta.build_cirq_circuit(qasm)
+    return cirq.unitary(circ)
+
+
+@pytest.mark.parametrize(
+    "qasm,expected",
+    [
+        (
+            'OPENQASM 3.0;\ninclude "stdgates.inc";\nqubit[1] q;\nh q;\n',
+            np.array([[1, 1], [1, -1]], dtype=complex) / np.sqrt(2),
+        ),
+        (
+            'OPENQASM 3.0;\ninclude "stdgates.inc";\nqubit[1] q;\nx q;\n',
+            np.array([[0, 1], [1, 0]], dtype=complex),
+        ),
+        (
+            'OPENQASM 3.0;\ninclude "stdgates.inc";\nqubit[1] q;\nz q;\n',
+            np.array([[1, 0], [0, -1]], dtype=complex),
+        ),
+        (
+            'OPENQASM 3.0;\ninclude "stdgates.inc";\nqubit[2] q;\ncx q[0], q[1];\n',
+            # OpenQASM cx = ctrl @ x where x = e^{-iπ/2} X, so the controlled block
+            # carries a -i phase (not a global phase: the diagonal stays +1).
+            np.array(
+                [[1, 0, 0, 0], [0, 1, 0, 0], [0, 0, 0, -1j], [0, 0, -1j, 0]],
+                dtype=complex,
+            ),
+        ),
+    ],
+)
+def test_cirq_unitary_equivalence(qasm, expected):
+    # Compare up to global phase (OpenQASM stdgates carry baked-in phases).
+    got = _cirq_unitary(qasm)
+    assert _unitaries_equal_up_to_phase(got, expected)
+
+
+def _unitaries_equal_up_to_phase(a, b, tol=1e-9):
+    """True if a == e^{iθ} b for some global phase θ."""
+    # Find the first nonzero entry of b to extract the phase.
+    idx = np.argmax(np.abs(b.flatten()))
+    if abs(b.flatten()[idx]) < tol:
+        return np.allclose(a, b, atol=tol)
+    phase = a.flatten()[idx] / b.flatten()[idx]
+    return np.allclose(a, phase * b, atol=tol)
+
+
+def test_cirq_bell_statevector():
+    import cirq
+
+    circ = rustsetta.build_cirq_circuit(
+        'OPENQASM 3.0;\ninclude "stdgates.inc";\nqubit[2] q;\nh q[0];\ncx q[0], q[1];\n'
+    )
+    sv = circ.final_state_vector if hasattr(circ, "final_state_vector") else None
+    # Use the simulator for the statevector.
+    result = cirq.Simulator().simulate(circ)
+    state = result.final_state_vector
+    # Bell state: |00> and |11> components equal in magnitude.
+    assert abs(abs(state[0]) - abs(state[3])) < 1e-9
+    assert abs(state[1]) < 1e-9 and abs(state[2]) < 1e-9
+
+
+# ---------------------------------------------------------------------------
+# Qiskit builder
+# ---------------------------------------------------------------------------
+
+def test_qiskit_builder_registers():
+    qc = rustsetta.build_qiskit_circuit(
+        'OPENQASM 3.0;\ninclude "stdgates.inc";\nqubit[2] q;\nbit[1] c;\nh q[0];\nc[0] = measure q[0];\n'
+    )
+    assert qc.num_qubits == 2
+    assert qc.num_clbits == 1
+    assert qc.qregs[0].name == "q"
+    assert qc.cregs[0].name == "c"
+
+
+def test_qiskit_builder_symbolic():
+    qc = rustsetta.build_qiskit_circuit(
+        'OPENQASM 3.0;\ninclude "stdgates.inc";\ninput float[64] theta;\nqubit[1] q;\nrz(theta) q;\n'
+    )
+    param_names = {p.name for p in qc.parameters}
+    assert "theta" in param_names
+
+
+def test_qiskit_builder_modifiers():
+    qc = rustsetta.build_qiskit_circuit(
+        'OPENQASM 3.0;\ninclude "stdgates.inc";\nqubit[2] q;\ninv @ h q[0];\npow(2) @ rx(0.6) q[1];\n'
+    )
+    # Should build without error and contain the gates.
+    assert qc.num_qubits == 2
+    op_names = {inst.operation.name for inst in qc.data}
+    assert len(op_names) >= 2
+
+
+def test_qiskit_circuit_simulates():
+    from qiskit.quantum_info import Statevector
+
+    qc = rustsetta.build_qiskit_circuit(
+        'OPENQASM 3.0;\ninclude "stdgates.inc";\nqubit[2] q;\nh q[0];\ncx q[0], q[1];\n'
+    )
+    sv = Statevector.from_instruction(qc)
+    state = sv.data
+    assert abs(abs(state[0]) - abs(state[3])) < 1e-9
+    assert abs(state[1]) < 1e-9 and abs(state[2]) < 1e-9
+
+
+# ---------------------------------------------------------------------------
+# Cross-framework consistency
+# ---------------------------------------------------------------------------
+
+def test_cirq_and_qiskit_agree_on_bell():
+    import cirq
+    from qiskit.quantum_info import Statevector
+
+    qasm = 'OPENQASM 3.0;\ninclude "stdgates.inc";\nqubit[2] q;\nh q[0];\ncx q[0], q[1];\n'
+
+    cirq_circ = rustsetta.build_cirq_circuit(qasm)
+    cirq_state = cirq.Simulator().simulate(cirq_circ).final_state_vector
+
+    qc = rustsetta.build_qiskit_circuit(qasm)
+    qiskit_state = Statevector.from_instruction(qc).data
+
+    # Both should be Bell states: compare magnitudes (ordering differs: cirq big-endian,
+    # qiskit little-endian). Cast to float64 to avoid float32/float64 mismatch.
+    cirq_mags = sorted(round(float(abs(x)), 6) for x in cirq_state)
+    qiskit_mags = sorted(round(float(abs(x)), 6) for x in qiskit_state)
+    assert cirq_mags == qiskit_mags
+
+
+# ---------------------------------------------------------------------------
+# Stim + neutral atom
+# ---------------------------------------------------------------------------
+
+def test_to_stim_bell():
+    qasm = """
+        OPENQASM 3.0;
+        include "stdgates.inc";
+        qubit[2] q;
+        h q[0];
+        cx q[0], q[1];
+    """
+    text = rustsetta.to_stim(qasm)
+    assert "H 0" in text
+    assert "CX 0 1" in text
+
+
+def test_to_stim_fuses_mr():
+    qasm = """
+        OPENQASM 3.0;
+        include "stdgates.inc";
+        qubit[3] q;
+        bit[1] s;
+        h q[2];
+        s[0] = measure q[2];
+        reset q[2];
+    """
+    text = rustsetta.to_stim(qasm)
+    assert "MR 2" in text
+
+
+def test_to_stim_rejects_toffoli():
+    qasm = """
+        OPENQASM 3.0;
+        include "stdgates.inc";
+        qubit[3] q;
+        ccx q[0], q[1], q[2];
+    """
+    with pytest.raises(rustsetta.QasmError):
+        rustsetta.to_stim(qasm)
+    # Even with the flag set, we still reject (no decomposer yet).
+    with pytest.raises(rustsetta.QasmError):
+        rustsetta.to_stim(qasm, allow_non_clifford_toffoli=True)
+
+
+def test_to_stim_roundtrips_stim():
+    import stim
+
+    qasm = """
+        OPENQASM 3.0;
+        include "stdgates.inc";
+        qubit[3] q;
+        bit[2] s;
+        h q[2];
+        cz q[0], q[2];
+        cz q[1], q[2];
+        h q[2];
+        s[0] = measure q[2];
+        reset q[2];
+    """
+    text = rustsetta.to_stim(qasm)
+    # Must parse without error.
+    c = stim.Circuit(text)
+    # Sample a few shots to verify it's executable.
+    s = c.compile_sampler().sample(shots=5)
+    assert s.shape == (5, 1)
+
+
+def test_neutral_atom_blockade():
+    qasm = """
+        OPENQASM 3.0;
+        include "stdgates.inc";
+        qubit[3] q;
+        bit[1] s;
+        h q[0];
+        cz q[0], q[2];
+        s[0] = measure q[0];
+    """
+    # q[0]=(0,0), q[2]=(5,0): distance 5 µm. With radius 4 µm, this should flag NA001.
+    diags = rustsetta.lint_neutral_atom(
+        qasm,
+        atom_positions=[(0.0, 0.0), (0.0, 0.0), (5.0, 0.0)],
+        blockade_radius_um=4.0,
+        max_idle_ns=50000.0,
+    )
+    codes = [d["code"] for d in diags]
+    assert "NA001" in codes, f"expected NA001 for 5µm > 4µm radius, got {codes}"
+
+
+def test_neutral_atom_idle():
+    qasm = """
+        OPENQASM 3.0;
+        include "stdgates.inc";
+        qubit[2] q;
+        bit[1] s;
+        h q[0];
+        delay[60000ns] q[1];
+        s[0] = measure q[0];
+    """
+    diags = rustsetta.lint_neutral_atom(
+        qasm,
+        atom_positions=[(0.0, 0.0), (0.0, 0.0)],
+        blockade_radius_um=10.0,
+        max_idle_ns=50000.0,
+    )
+    codes = [d["code"] for d in diags]
+    assert "NA002" in codes, f"expected NA002 for 60µs > 50µs budget, got {codes}"
+
+
+def test_neutral_atom_symbolic_warn():
+    qasm = """
+        OPENQASM 3.0;
+        input float d;
+        include "stdgates.inc";
+        qubit[1] q;
+        delay[d * 1ns] q[0];
+    """
+    diags = rustsetta.lint_neutral_atom(
+        qasm,
+        atom_positions=[(0.0, 0.0)],
+        blockade_radius_um=10.0,
+        max_idle_ns=50000.0,
+    )
+    assert len(diags) == 1
+    assert diags[0]["code"] == "NA002"
+    assert "symbolic" in diags[0]["message"]
+
+
+def test_compile_still_returns_dict():
+    qasm = """
+        OPENQASM 3.0;
+        include "stdgates.inc";
+        qubit[2] q;
+        h q[0];
+        cx q[0], q[1];
+    """
+    ir = rustsetta.compile(qasm)
+    assert isinstance(ir, dict)
+    assert ir["num_qubits"] == 2
+
+
+def test_qiskit_builder_symbolic_expression():
+    """Regression: symbolic ParamExpr trees (add/sub/mul/div/neg/pow) must build.
+
+    The IR dict schema uses left/right/expr/base/exp keys; a mismatch here once
+    raised KeyError: 'lhs'.
+    """
+    qc = rustsetta.build_qiskit_circuit(
+        """
+        OPENQASM 3.0;
+        include "stdgates.inc";
+        input float[64] theta;
+        qubit[1] q;
+        rz(theta + 0.5) q;
+        rx(theta * 2) q;
+        ry(-theta) q;
+        """
+    )
+    param_names = {p.name for p in qc.parameters}
+    assert "theta" in param_names
+
+
+def test_qiskit_builder_delay():
+    """Regression: delay instructions carry their duration under the 'duration' key."""
+    qc = rustsetta.build_qiskit_circuit(
+        """
+        OPENQASM 3.0;
+        include "stdgates.inc";
+        qubit[1] q;
+        delay[100ns] q;
+        """
+    )
+    assert qc.num_qubits == 1
+    op_names = {inst.operation.name for inst in qc.data}
+    assert "delay" in op_names
+
+
+def test_circuit_ir_wrapper_methods():
+    """compile_ir() returns a CircuitIr wrapper exposing to_dict/to_stim/lint_neutral_atom."""
+    qasm = """
+        OPENQASM 3.0;
+        include "stdgates.inc";
+        qubit[2] q;
+        h q[0];
+        cx q[0], q[1];
+    """
+    ir = rustsetta.compile_ir(qasm)
+    assert isinstance(ir.to_dict(), dict)
+    assert "H 0" in ir.to_stim()
+    diags = ir.lint_neutral_atom(
+        atom_positions=[(0.0, 0.0), (14.0, 0.0)],
+        blockade_radius_um=10.0,
+        max_idle_ns=50000.0,
+    )
+    assert isinstance(diags, list)
