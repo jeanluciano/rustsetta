@@ -1,0 +1,336 @@
+use crate::span::SourceSpan;
+use crate::token::TimeUnitSuffix;
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Program {
+    pub version: Option<VersionHeader>,
+    pub stmts: Vec<Stmt>,
+    pub span: SourceSpan,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VersionHeader {
+    pub version: String,
+    pub span: SourceSpan,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Ident {
+    pub name: String,
+    pub span: SourceSpan,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ScalarType {
+    Qubit,
+    Bit,
+    Int,
+    Uint,
+    Float,
+    Angle,
+    Bool,
+    Duration,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TypeSpec {
+    pub scalar: ScalarType,
+    pub designator: Option<Expr>,
+    pub span: SourceSpan,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum ClassicalInit {
+    Expr(Expr),
+    Measure(GateOperand),
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum AssignRhs {
+    Expr(Expr),
+    Measure(GateOperand),
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum Stmt {
+    Include {
+        path: String,
+        span: SourceSpan,
+    },
+    QuantumDecl {
+        ty: TypeSpec,
+        name: Ident,
+        span: SourceSpan,
+    },
+    ClassicalDecl {
+        is_const: bool,
+        ty: TypeSpec,
+        name: Ident,
+        init: Option<ClassicalInit>,
+        span: SourceSpan,
+    },
+    InputDecl {
+        ty: TypeSpec,
+        name: Ident,
+        span: SourceSpan,
+    },
+    AliasDecl {
+        name: Ident,
+        value: AliasExpr,
+        span: SourceSpan,
+    },
+    GateDecl {
+        name: Ident,
+        params: Vec<Ident>,
+        qubits: Vec<Ident>,
+        body: Vec<Stmt>,
+        span: SourceSpan,
+    },
+    DefcalStub {
+        name: Ident,
+        qubits: Vec<GateOperand>,
+        span: SourceSpan,
+    },
+    GateCall {
+        modifiers: Vec<ModifierNode>,
+        name: Ident,
+        params: Vec<Expr>,
+        qubits: Vec<GateOperand>,
+        span: SourceSpan,
+    },
+    Gphase {
+        modifiers: Vec<ModifierNode>,
+        angle: Expr,
+        span: SourceSpan,
+    },
+    Measure {
+        qubit: GateOperand,
+        target: Option<IndexedTarget>,
+        span: SourceSpan,
+    },
+    Assign {
+        target: IndexedTarget,
+        value: AssignRhs,
+        span: SourceSpan,
+    },
+    Reset {
+        operand: GateOperand,
+        span: SourceSpan,
+    },
+    Barrier {
+        operands: Vec<GateOperand>,
+        span: SourceSpan,
+    },
+    Delay {
+        duration: Expr,
+        operands: Vec<GateOperand>,
+        span: SourceSpan,
+    },
+    If {
+        condition: Expr,
+        then_body: Vec<Stmt>,
+        else_body: Option<Vec<Stmt>>,
+        span: SourceSpan,
+    },
+    For {
+        var_ty: TypeSpec,
+        var_name: Ident,
+        iterable: ForIterable,
+        body: Vec<Stmt>,
+        span: SourceSpan,
+    },
+    Unsupported {
+        construct: String,
+        span: SourceSpan,
+    },
+}
+
+impl Stmt {
+    pub fn span(&self) -> SourceSpan {
+        match self {
+            Self::Include { span, .. }
+            | Self::QuantumDecl { span, .. }
+            | Self::ClassicalDecl { span, .. }
+            | Self::InputDecl { span, .. }
+            | Self::AliasDecl { span, .. }
+            | Self::GateDecl { span, .. }
+            | Self::DefcalStub { span, .. }
+            | Self::GateCall { span, .. }
+            | Self::Gphase { span, .. }
+            | Self::Measure { span, .. }
+            | Self::Assign { span, .. }
+            | Self::Reset { span, .. }
+            | Self::Barrier { span, .. }
+            | Self::Delay { span, .. }
+            | Self::If { span, .. }
+            | Self::For { span, .. }
+            | Self::Unsupported { span, .. } => *span,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ModifierNode {
+    pub kind: ModifierKind,
+    pub span: SourceSpan,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum ModifierKind {
+    Inv,
+    Pow(Expr),
+    Ctrl(Option<Expr>),
+    NegCtrl(Option<Expr>),
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum GateOperand {
+    Indexed {
+        name: Ident,
+        indices: Vec<IndexItem>,
+        span: SourceSpan,
+    },
+    Hardware {
+        id: u32,
+        span: SourceSpan,
+    },
+}
+
+impl GateOperand {
+    pub fn span(&self) -> SourceSpan {
+        match self {
+            Self::Indexed { span, .. } | Self::Hardware { span, .. } => *span,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct IndexedTarget {
+    pub name: Ident,
+    pub indices: Vec<IndexItem>,
+    pub span: SourceSpan,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum IndexItem {
+    Single(Expr),
+    Range(RangeExpr),
+    Set(Vec<Expr>),
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RangeExpr {
+    pub start: Option<Expr>,
+    pub step: Option<Expr>,
+    pub stop: Option<Expr>,
+    pub span: SourceSpan,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AliasExpr {
+    pub terms: Vec<GateOperand>,
+    pub span: SourceSpan,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum ForIterable {
+    Range(RangeExpr),
+    Set(Vec<Expr>),
+    Expr(Expr),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum UnaryOp {
+    Neg,
+    Pos,
+    LogNot,
+    BitNot,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum BinaryOp {
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Rem,
+    Pow,
+    Eq,
+    Ne,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+    BitAnd,
+    BitOr,
+    BitXor,
+    Shl,
+    Shr,
+    LogAnd,
+    LogOr,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum Expr {
+    IntLit {
+        value: i64,
+        span: SourceSpan,
+    },
+    FloatLit {
+        value: f64,
+        span: SourceSpan,
+    },
+    BoolLit {
+        value: bool,
+        span: SourceSpan,
+    },
+    StringLit {
+        value: String,
+        span: SourceSpan,
+    },
+    DurationLit {
+        value: f64,
+        unit: TimeUnitSuffix,
+        span: SourceSpan,
+    },
+    Ident(Ident),
+    Index {
+        target: Box<Expr>,
+        index: Box<IndexItem>,
+        span: SourceSpan,
+    },
+    Unary {
+        op: UnaryOp,
+        operand: Box<Expr>,
+        span: SourceSpan,
+    },
+    Binary {
+        op: BinaryOp,
+        lhs: Box<Expr>,
+        rhs: Box<Expr>,
+        span: SourceSpan,
+    },
+    Call {
+        callee: Ident,
+        args: Vec<Expr>,
+        span: SourceSpan,
+    },
+}
+
+impl Expr {
+    pub fn span(&self) -> SourceSpan {
+        match self {
+            Self::IntLit { span, .. }
+            | Self::FloatLit { span, .. }
+            | Self::BoolLit { span, .. }
+            | Self::StringLit { span, .. }
+            | Self::DurationLit { span, .. }
+            | Self::Index { span, .. }
+            | Self::Unary { span, .. }
+            | Self::Binary { span, .. }
+            | Self::Call { span, .. } => *span,
+            Self::Ident(id) => id.span,
+        }
+    }
+}

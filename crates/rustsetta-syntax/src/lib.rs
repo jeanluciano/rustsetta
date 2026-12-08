@@ -1,0 +1,123 @@
+#![forbid(unsafe_code)]
+
+pub mod ast;
+pub mod lexer;
+pub mod parser;
+pub mod span;
+pub mod stdgates;
+pub mod token;
+
+pub use ast::Program;
+pub use span::{FileId, LineColSpan, SourceFile, SourceMap, SourceSpan};
+pub use stdgates::{VirtualIncludeResolver, STDGATES_INC};
+pub use token::{SyntaxError, TimeUnitSuffix, Token, TokenKind};
+
+/// Parsed OpenQASM 3.0 compilation unit with resolved virtual includes and source map.
+#[derive(Debug, Clone)]
+pub struct ParsedSource {
+    pub program: Program,
+    /// Virtual/included programs mapped by `(include_path, FileId, Program)`.
+    pub includes: Vec<(String, FileId, Program)>,
+    pub source_map: SourceMap,
+    pub errors: Vec<SyntaxError>,
+}
+
+/// Parses an OpenQASM 3.0 source string and resolves `include` statements in memory.
+pub fn parse_qasm3_source(source: &str) -> ParsedSource {
+    parse_qasm3_with_includes(source, &VirtualIncludeResolver::default())
+}
+
+pub fn parse_qasm3_with_includes(
+    source: &str,
+    resolver: &VirtualIncludeResolver,
+) -> ParsedSource {
+    let mut source_map = SourceMap::new_with_root("<input>", source);
+    let (program, mut errors) = parser::parse_file(FileId::ROOT, source);
+
+    let mut includes = Vec::new();
+    for stmt in &program.stmts {
+        if let ast::Stmt::Include { path, span } = stmt {
+            if includes.iter().any(|(p, _, _)| p == path) {
+                continue;
+            }
+            if let Some(inc_src) = resolver.resolve(path) {
+                let file_id = source_map.add_file(path.clone(), inc_src);
+                let (inc_prog, inc_errs) = parser::parse_file(file_id, inc_src);
+                errors.extend(inc_errs);
+                includes.push((path.clone(), file_id, inc_prog));
+            } else {
+                errors.push(SyntaxError {
+                    message: format!("cannot resolve include file '{path}'"),
+                    span: *span,
+                    hint: Some("Built-in virtual includes: \"stdgates.inc\".".to_string()),
+                });
+            }
+        }
+    }
+
+    ParsedSource {
+        program,
+        includes,
+        source_map,
+        errors,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_stdgates_without_errors() {
+        let parsed = parse_qasm3_source(
+            r#"
+            OPENQASM 3.0;
+            include "stdgates.inc";
+            qubit[2] q;
+            bit[2] c;
+            h q[0];
+            ctrl @ inv @ pow(0.5) @ rx(π / 4) q[0], q[1];
+            delay[100ns] q;
+            c = measure q;
+            "#,
+        );
+        assert!(parsed.errors.is_empty(), "unexpected errors: {:?}", parsed.errors);
+        assert_eq!(parsed.includes.len(), 1);
+        assert_eq!(parsed.program.stmts.len(), 7);
+    }
+
+    #[test]
+    fn recovers_multiple_syntax_errors_in_one_pass() {
+        let bad = r#"
+            OPENQASM 3.0;
+            qubit[2] q;
+            rx(0.5 q[0];
+            h q[0];
+            cx q[0], ;
+            reset q[1];
+        "#;
+        let parsed = parse_qasm3_source(bad);
+        assert!(parsed.errors.len() >= 2, "expected >=2 recovered errors, got {:?}", parsed.errors);
+        // Statements after recovered errors (`h q[0];` and `reset q[1];`) still parsed!
+        assert!(parsed
+            .program
+            .stmts
+            .iter()
+            .any(|s| matches!(s, ast::Stmt::Reset { .. })));
+    }
+
+    #[test]
+    fn utf8_column_resolution_handles_unicode_math_symbols() {
+        let src = "OPENQASM 3.0;\nrz(π + τ + ℇ) $0;\n";
+        let parsed = parse_qasm3_source(src);
+        assert!(parsed.errors.is_empty(), "{:?}", parsed.errors);
+        if let ast::Stmt::GateCall { qubits, .. } = &parsed.program.stmts[0] {
+            let lc = parsed.source_map.resolve_span(qubits[0].span());
+            assert_eq!(lc.line, 2);
+            // `rz(π + τ + ℇ) ` is 14 Unicode scalar characters, so `$0` starts at column 15
+            assert_eq!(lc.col, 15);
+        } else {
+            panic!("expected GateCall");
+        }
+    }
+}

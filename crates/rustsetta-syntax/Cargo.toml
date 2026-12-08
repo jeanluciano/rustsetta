@@ -1,0 +1,10 @@
+[package]
+name = "rustsetta-syntax"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Pure-Rust OpenQASM 3.0 lexer, recursive-descent/Pratt parser, and virtual include resolver"
+
+[dependencies]
+serde.workspace = true
+thiserror.workspace = true
