@@ -4,6 +4,7 @@ pub mod diag;
 pub mod ir;
 pub mod lint;
 pub mod lower;
+pub mod neutral_atom;
 pub mod validate;
 
 pub use diag::{Diagnostic, LintReport, Severity};
@@ -11,6 +12,7 @@ pub use ir::{
     CircuitIr, ClassicalCondition, ClbitId, CompileLimits, ControlPolarity, Duration,
     GateModifiers, InputParamDecl, Instruction, ParamExpr, QubitId, RegisterDecl, TimeUnit,
 };
+pub use neutral_atom::{lint_neutral_atom, NeutralAtomConfig};
 pub use lint::{lint_source, lint_source_with_limits};
 pub use lower::{atomic_stdgate_arity, compile_qasm3, compile_qasm3_with_limits, lower_parsed_source};
 pub use validate::validate_circuit;
