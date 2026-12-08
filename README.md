@@ -290,6 +290,10 @@ pytest tests/test_rustsetta.py
 python tests/verify_cirq_roundtrip.py
 ```
 
+ Notebook chapters under `notebook/` interleave rustsetta examples and are executed as tests with
+ nbval: `pip install nbval ipykernel`, then `pytest -m notebooks` (exclude with `-m "not notebooks"`).
+ The `notebook/` tree is local/untracked by default, so the harness skips it when absent.
+
 ---
 
 ## Roadmap
