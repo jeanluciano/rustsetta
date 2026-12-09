@@ -214,14 +214,17 @@ fn apply_modifiers(
     //   * controlled U: emit ZPowGate(-θ/2π, gs=0) = diag(1, e^{-iθ/2}) on the control wire
     //     (applies e^{-iθ/2} only when control=1, exactly what ctrl@U needs);
     //   * uncontrolled U: emit a 0-qubit GlobalPhaseGate(e^{-iθ/2}) (a true global phase).
+    // For the adjoint the gate is now U(-θ,-λ,-φ) = e^{-iθ/2}·PhasedXZ(-θ/π,-(φ+λ)/π,0.5+φ/π),
+    // so the compensating phase flips sign to e^{+iθ/2}.
     if is_phased_xz(&gate) {
         if let Some(th) = u_param(params, name) {
+            let sign = if modifiers.adjoint { 1.0 } else { -1.0 };
             let has_controls = !inherent_controls.is_empty() || !modifiers.controls.is_empty();
             if has_controls {
-                let comp = pow_gate("ZPowGate", -th / (2.0 * std::f64::consts::PI), 0.0);
+                let comp = pow_gate("ZPowGate", sign * th / (2.0 * std::f64::consts::PI), 0.0);
                 pre_control_ops.push(comp);
             } else {
-                global_phase_compensation = Some(-th / 2.0);
+                global_phase_compensation = Some(sign * th / 2.0);
             }
         }
     }
@@ -308,15 +311,19 @@ fn invert_gate(gate: &Value) -> Value {
             }
         }
         "PhasedXZGate" => {
-            // U(θ,φ,λ)^† = U(-θ,-λ,-φ)
+            // U(θ,φ,λ)^† = U(-θ,-λ,-φ). The stored exponents are
+            // x = θ/π, z = (φ+λ)/π, a = 0.5 - λ/π, so θ = x·π, λ = (0.5-a)·π,
+            // φ = (z+a-0.5)·π. The adjoint U(-θ,-λ,-φ) re-encodes as
+            // PhasedXZ(x'=-x, z'=-z, a'=z+a); calling `phased_xz` with the
+            // negated angles (θ,φ,λ) -> (-θ,-λ,-φ) produces exactly that.
             let x = gate.get("x_exponent").and_then(|v| v.as_f64()).unwrap_or(0.0);
             let z = gate.get("z_exponent").and_then(|v| v.as_f64()).unwrap_or(0.0);
             let a = gate.get("axis_phase_exponent").and_then(|v| v.as_f64()).unwrap_or(0.0);
             let pi = std::f64::consts::PI;
-            let th = -x * pi;
+            let th = x * pi;
             let lam = (0.5 - a) * pi;
-            let ph = z * pi - lam;
-            phased_xz(th, ph, lam)
+            let ph = (z + a - 0.5) * pi;
+            phased_xz(-th, -lam, -ph)
         }
         "IdentityGate" | "CSwapGate" => gate.clone(),
         _ => gate.clone(),
