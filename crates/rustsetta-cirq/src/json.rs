@@ -6,9 +6,10 @@
 
 use serde_json::Value;
 
-/// Builds a `cirq_type`-tagged JSON object from alternating key/value pairs.
+/// Builds a `cirq_type`-tagged JSON object from `key => value` pairs.
 ///
-/// Panics in debug builds if the argument list is not even; release builds truncate.
+/// The pair syntax makes an odd-length argument list a compile error, so there is
+/// no runtime failure mode to document.
 #[macro_export]
 macro_rules! cirq_obj {
     ($($key:expr => $val:expr),* $(,)?) => {{
