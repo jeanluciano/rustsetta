@@ -256,7 +256,9 @@ fn emit_clifford_gate(
     // Discrete gates with fractional powers become rotation gates.
     // pow(p) @ z = rz(2πp), pow(p) @ x = rx(2πp), pow(p) @ y = ry(2πp).
     let frac_power = power_factor.unwrap_or(1.0);
-    if (frac_power - 1.0).abs() > f64::EPSILON {
+    // Tolerance matches `ParamExpr::is_one` (1e-12) so `pow(1.0) @ z` folds to the
+    // discrete `Z` rather than a rotation; `f64::EPSILON` was too tight for computed values.
+    if (frac_power - 1.0).abs() > 1e-12 {
         let (sqrt_gate, pauli_gate) = match name {
             "z" => ("S", "Z"),
             "x" => ("SQRT_X", "X"),
@@ -513,6 +515,19 @@ mod tests {
         );
         let text2 = to_stim_circuit(&ir2).expect("pow(2) @ rx(pi/2) should emit");
         assert!(text2.contains("X 0"), "got: {text2}");
+
+        // pow(1.0) is "one" within the 1e-12 tolerance -> discrete Z, not a rotation.
+        let ir3 = compile(
+            r#"
+            OPENQASM 3.0;
+            include "stdgates.inc";
+            qubit[1] q;
+            pow(1.0) @ z q[0];
+            "#,
+        );
+        let text3 = to_stim_circuit(&ir3).expect("pow(1.0) @ z should emit");
+        assert!(text3.contains("Z 0"), "got: {text3}");
+        assert!(!text3.contains("RZ"), "pow(1.0) should fold to discrete Z, got: {text3}");
     }
 
     #[test]

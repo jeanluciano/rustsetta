@@ -165,4 +165,90 @@ if (c[0] == 1) {
         assert!(w002[0].message.contains("q[2]"));
         assert!(!report.diagnostics.iter().any(|d| d.code == "H001"));
     }
+
+    #[test]
+    fn folds_bitstring_initialized_bits_in_if_conditions() {
+        // `bit[4] c = "1010";` — little-endian: index 0 = LSB = rightmost char = '0'.
+        let src = r#"
+            OPENQASM 3.0;
+            include "stdgates.inc";
+            qubit[1] q;
+            bit[4] c = "1010";
+            if (c[0]) { x q; }
+            if (c[3]) { x q; }
+        "#;
+        let ir = compile_qasm3(src).expect("bitstring init should lower cleanly");
+        // c[0] = LSB = '0' -> folded away; c[3] = MSB = '1' -> x q emitted.
+        let gates: Vec<_> = ir
+            .instructions
+            .iter()
+            .filter_map(|i| match i {
+                Instruction::Gate { name, .. } => Some(name.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(gates, vec!["x"]);
+    }
+
+    #[test]
+    fn folds_single_bit_bool_initializer() {
+        let src = r#"
+            OPENQASM 3.0;
+            include "stdgates.inc";
+            qubit[1] q;
+            bit[1] c = true;
+            if (c) { x q; }
+        "#;
+        let ir = compile_qasm3(src).expect("bool bit init should lower cleanly");
+        let gates: Vec<_> = ir
+            .instructions
+            .iter()
+            .filter_map(|i| match i {
+                Instruction::Gate { name, .. } => Some(name.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(gates, vec!["x"]);
+
+        // False initializer folds the branch away entirely.
+        let src_false = r#"
+            OPENQASM 3.0;
+            include "stdgates.inc";
+            qubit[1] q;
+            bit[1] c = false;
+            if (c) { x q; }
+        "#;
+        let ir_false = compile_qasm3(src_false).expect("false bit init should lower cleanly");
+        assert!(ir_false
+            .instructions
+            .iter()
+            .all(|i| !matches!(i, Instruction::Gate { .. })));
+    }
+
+    #[test]
+    fn rejects_bitstring_width_mismatch() {
+        let src = r#"
+            OPENQASM 3.0;
+            qubit[1] q;
+            bit[4] c = "101";
+        "#;
+        let errs = compile_qasm3(src).unwrap_err();
+        assert_eq!(errs[0].code, "E004");
+        assert!(errs[0].message.contains("does not match register width"));
+    }
+
+    #[test]
+    fn allows_zero_width_registers() {
+        let ir = compile_qasm3("OPENQASM 3.0;\nqubit[0] q;\n").expect("qubit[0] should compile");
+        assert_eq!(ir.num_qubits, 0);
+        let ir2 = compile_qasm3("OPENQASM 3.0;\nbit[0] c;\n").expect("bit[0] should compile");
+        assert_eq!(ir2.num_clbits, 0);
+    }
+
+    #[test]
+    fn rejects_negative_register_width() {
+        let errs = compile_qasm3("OPENQASM 3.0;\nqubit[-1] q;\n").unwrap_err();
+        assert_eq!(errs[0].code, "E003");
+        assert!(errs[0].message.contains("non-negative"));
+    }
 }

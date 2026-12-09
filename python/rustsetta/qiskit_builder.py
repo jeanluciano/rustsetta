@@ -180,11 +180,18 @@ def _emit_instruction(qc, instr: Dict[str, Any], params: Dict[str, Any], Paramet
         qubits = [_resolve_qubit(qc, q) for q in instr["qubits"]]
         qc.barrier(*qubits)
     elif op == "delay":
-        # Qiskit represents delay via QuantumCircuit.delay; unit conversion is best-effort.
-        # The IR dict carries the duration under "duration" (a ParamExpr) and "unit".
+        # Qiskit represents delay via QuantumCircuit.delay; symbolic durations cannot be
+        # expressed as a concrete qiskit delay, so they are rejected rather than silently
+        # emitted as a zero-length delay.
+        from . import QasmError
+
         qubits = [_resolve_qubit(qc, q) for q in instr["qubits"]]
         duration = instr["duration"]
-        dt_value = duration["value"] if duration["kind"] == "const" else 0.0
+        if duration["kind"] != "const":
+            raise QasmError(
+                "symbolic delay cannot be emitted to Qiskit (only constant durations are supported)"
+            )
+        dt_value = duration["value"]
         qc.delay(int(dt_value), *qubits, unit=instr["unit"] if instr["unit"] != "dt" else "dt")
     elif op == "if_else":
         _emit_if_else(qc, instr, params, Parameter)
@@ -221,8 +228,15 @@ def _emit_gate(qc, instr: Dict[str, Any], params: Dict[str, Any], Parameter) -> 
     if instr.get("adjoint"):
         base = base.inverse()
     power = instr.get("power")
-    if power is not None and power["kind"] == "const" and power["value"] != 1.0:
-        base = base.power(power["value"])
+    if power is not None:
+        if power["kind"] != "const":
+            from . import QasmError
+
+            raise QasmError(
+                "symbolic power modifier cannot be emitted to Qiskit (only constant powers are supported)"
+            )
+        if power["value"] != 1.0:
+            base = base.power(power["value"])
 
     qc.append(base, control_qubits + target_qubits)
 
@@ -335,41 +349,40 @@ def _emit_if_else(qc, instr: Dict[str, Any], params: Dict[str, Any], Parameter) 
     """Emits an IfElse instruction as a qiskit ``IfElseOp`` with classical controls.
 
     Builds the ``then``/``else`` bodies as sub-circuits (:func:`_build_body`), resolves
-    the IR condition to a qiskit ``Clbit``/``ClassicalExpr`` comparison, and appends the
-    conditional op. Falls back to composing the bodies unconditionally if ``IfElseOp``
-    construction fails (lossy but non-fatal).
+    the IR condition to a qiskit tuple condition (``(clbit, expected)`` or
+    ``(register, expected)``), and appends the conditional op. Construction failures
+    propagate as :class:`~rustsetta.QasmError` rather than silently running both bodies.
     """
-    from qiskit.circuit import ClassicalRegister  # noqa: F401
+    from qiskit.circuit import IfElseOp
+
+    from . import QasmError
 
     cond = instr["condition"]
     # Build then/else bodies as sub-circuits.
     then_qc = _build_body(qc, instr["then_body"], params, Parameter)
     else_qc = _build_body(qc, instr["else_body"], params, Parameter) if instr["else_body"] else None
 
-    # Resolve the condition to a ClassicalExpr.
-    from qiskit.circuit.classicalregister import ClassicalRegister as CR
-
+    # Resolve the condition to a tuple condition consumed by IfElseOp.
     if cond["kind"] == "bit_eq":
         clbit = _resolve_clbit(qc, cond["clbit"])
-        expr = clbit == (1 if cond["expected"] else 0)
+        expr = (clbit, 1 if cond["expected"] else 0)
     else:
-        # Register equality: build a bitwise expression over the register's clbits.
+        # Register equality: look up the named ClassicalRegister and compare to expected.
         reg_name = cond["reg_name"]
-        clbits = [_resolve_clbit(qc, c) for c in cond["clbits"]]
-        expected = cond["expected"]
-        # Sum of (bit << index) == expected
-        expr = _register_condition(clbits, expected)
+        reg = next((r for r in qc.cregs if r.name == reg_name), None)
+        if reg is None:
+            raise QasmError(
+                f"if/else references unknown classical register '{reg_name}' (condition {cond})"
+            )
+        expr = (reg, cond["expected"])
 
     try:
-        from qiskit.circuit import IfElseOp
-
         op = IfElseOp(expr, then_qc, else_qc)
-        qc.append(op, qc.qubits)
-    except Exception:
-        # Fallback: emit bodies unconditionally (lossy but non-fatal).
-        qc.compose(then_qc, inplace=True)
-        if else_qc is not None:
-            qc.compose(else_qc, inplace=True)
+        qc.append(op, qc.qubits, qc.clbits)
+    except Exception as e:
+        raise QasmError(
+            f"failed to construct if/else instruction for condition {cond}: {e}"
+        ) from e
 
 
 def _build_body(qc, body: List[Dict[str, Any]], params: Dict[str, Any], Parameter):
@@ -380,22 +393,6 @@ def _build_body(qc, body: List[Dict[str, Any]], params: Dict[str, Any], Paramete
     for instr in body:
         _emit_instruction(sub, instr, params, Parameter)
     return sub
-
-
-def _register_condition(clbits, expected: int):
-    """Builds a qiskit ``ClassicalExpr`` for multi-bit register equality.
-
-    Combines the register's clbits into a shifted-XOR expression and compares it to
-    ``expected``. Note: qiskit's classical-expression API for multi-bit register
-    equality is limited, so this is a best-effort encoding (single-bit registers reduce
-    to a direct ``clbit == value`` comparison).
-    """
-    expr = None
-    for i, bit in enumerate(clbits):
-        term = (bit << i) if i > 0 else bit
-        expr = term if expr is None else (expr ^ term)
-    # This is a placeholder; qiskit's classical expr API for register equality is limited.
-    return clbits[0] == (expected & 1) if len(clbits) == 1 else expr == expected
 
 
 def _resolve_qubit(qc, qubit_id: int):

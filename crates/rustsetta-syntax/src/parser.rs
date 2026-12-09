@@ -209,6 +209,10 @@ impl Parser {
                 span: ver_tok.span,
                 hint: Some("Change the header to 'OPENQASM 3.0;'.".to_string()),
             });
+            // Fatal: an unsupported version must not compile, so stop parsing here
+            // (the error is already recorded; `lower_parsed_source` fatals on any error).
+            let _ = self.expect(&TokenKind::Semi);
+            return Err(());
         }
 
         let semi = self.expect(&TokenKind::Semi)?;
@@ -458,6 +462,9 @@ impl Parser {
             if self.eat(&TokenKind::Comma).is_none() {
                 break;
             }
+            if matches!(self.peek_kind(), TokenKind::LBrace) {
+                break;
+            }
         }
 
         let (body, end_span) = self.parse_braced_block()?;
@@ -579,6 +586,9 @@ impl Parser {
                     if self.eat(&TokenKind::Comma).is_none() {
                         break;
                     }
+                    if matches!(self.peek_kind(), TokenKind::Semi) {
+                        break;
+                    }
                 }
             }
             let semi = self.expect(&TokenKind::Semi)?;
@@ -625,6 +635,9 @@ impl Parser {
         loop {
             qubits.push(self.parse_gate_operand()?);
             if self.eat(&TokenKind::Comma).is_none() {
+                break;
+            }
+            if matches!(self.peek_kind(), TokenKind::Semi) {
                 break;
             }
         }
@@ -690,6 +703,9 @@ impl Parser {
                 if self.eat(&TokenKind::Comma).is_none() {
                     break;
                 }
+                if matches!(self.peek_kind(), TokenKind::Semi) {
+                    break;
+                }
             }
         }
         let semi = self.expect(&TokenKind::Semi)?;
@@ -710,6 +726,9 @@ impl Parser {
             loop {
                 operands.push(self.parse_gate_operand()?);
                 if self.eat(&TokenKind::Comma).is_none() {
+                    break;
+                }
+                if matches!(self.peek_kind(), TokenKind::Semi) {
                     break;
                 }
             }

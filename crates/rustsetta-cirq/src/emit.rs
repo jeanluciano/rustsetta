@@ -5,7 +5,7 @@
 //! pack operations into `Moment` slices while respecting measurement-feedforward causality.
 
 use crate::cirq_obj;
-use crate::gates::map_atomic_gate;
+use crate::gates::{map_atomic_gate, pow_gate};
 use crate::json::{arr, b, f, i, s};
 use crate::scheduler::{schedule_block, CausalScheduler, ScheduledOp};
 use rustsetta_ir::{
@@ -194,10 +194,42 @@ fn emit_gate_into(
     let (controls, targets) = qubits.split_at(n_ctrl);
     let target_qubits: Vec<Value> = targets.iter().map(|&q| line_qubit(q)).collect();
 
-    // Pre-control compensation ops (controlled-U phase) act on control wire 0 before the
-    // controlled gate. Emit them first so ordering within the moment is preserved.
-    for comp in &mapped.pre_control_ops {
-        out.push(gate_operation(comp.clone(), &[line_qubit(controls[0])]));
+    let op = if mapped.controls.is_empty() {
+        gate_operation(mapped.gate, &target_qubits)
+    } else {
+        controlled_operation(mapped.gate, controls, &mapped.controls, &target_qubits)
+    };
+
+    // Gates that need extra ops on control wire 0 (controlled-U phase compensation, or the
+    // `cu` gate's γ phase) cannot share a Cirq moment with the controlled gate: both touch
+    // wire 0, and Cirq rejects overlapping operations in one moment. Wrap the whole emission
+    // in a nested `CircuitOperation` whose inner moments place each op group separately.
+    if !mapped.pre_control_ops.is_empty() || mapped.cu_gamma.is_some() {
+        let mut inner_moments: Vec<Value> = Vec::new();
+
+        // Moment 0: the cu gate's γ phase p(γ) on control wire 0.
+        if let Some(gamma) = mapped.cu_gamma {
+            let z = pow_gate("ZPowGate", gamma / std::f64::consts::PI, 0.0);
+            inner_moments.push(moment_json(vec![gate_operation(z, &[line_qubit(controls[0])])]));
+        }
+
+        // Moment 1..: each pre-control compensation op on control wire 0, one per moment.
+        for comp in &mapped.pre_control_ops {
+            inner_moments.push(moment_json(vec![gate_operation(
+                comp.clone(),
+                &[line_qubit(controls[0])],
+            )]));
+        }
+
+        // Final moment: the (controlled) gate itself.
+        inner_moments.push(moment_json(vec![op]));
+
+        let frozen = cirq_obj! {
+            "cirq_type" => s("FrozenCircuit"),
+            "moments" => arr(inner_moments),
+        };
+        out.push(circuit_operation(frozen));
+        return Ok(());
     }
 
     // Uncontrolled-U global-phase compensation: PhasedXZGate = e^{iθ/2} U, so emit a
@@ -206,14 +238,16 @@ fn emit_gate_into(
     if let Some(angle) = mapped.global_phase_compensation {
         out.push(global_phase_gate_op(angle));
     }
-
-    let op = if mapped.controls.is_empty() {
-        gate_operation(mapped.gate, &target_qubits)
-    } else {
-        controlled_operation(mapped.gate, controls, &mapped.controls, &target_qubits)
-    };
     out.push(op);
     Ok(())
+}
+
+/// Builds a `Moment` JSON object wrapping a list of operation JSONs.
+fn moment_json(ops: Vec<Value>) -> Value {
+    cirq_obj! {
+        "cirq_type" => s("Moment"),
+        "operations" => arr(ops),
+    }
 }
 
 /// Builds a `ControlledOperation` JSON wrapping a base gate with explicit control wires

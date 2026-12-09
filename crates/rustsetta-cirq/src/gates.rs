@@ -36,6 +36,11 @@ pub struct MappedGate {
     /// compensated with e^{-iθ/2} to recover the exact OpenQASM U unitary. `None` when no
     /// compensation is needed.
     pub global_phase_compensation: Option<f64>,
+    /// The `cu` gate's relative-phase parameter γ (the 4th parameter), which OpenQASM
+    /// defines as `p(γ)` on the control wire. Carried through so the emitter can place it
+    /// in its own moment, avoiding a wire-0 overlap with the controlled gate. `None` when
+    /// the gate is not `cu` or γ is absent/zero.
+    pub cu_gamma: Option<f64>,
 }
 
 /// Maps an IR gate name + parameters + modifiers to Cirq gate JSON.
@@ -49,8 +54,8 @@ pub fn map_atomic_gate(
     params: &[ParamExpr],
     modifiers: &GateModifiers,
 ) -> Option<Result<MappedGate, String>> {
-    let (base, inherent_controls) = map_base_gate(name, params)?;
-    Some(apply_modifiers(base, params, modifiers, name, inherent_controls))
+    let (base, inherent_controls, cu_gamma) = map_base_gate(name, params)?;
+    Some(apply_modifiers(base, params, modifiers, name, inherent_controls, cu_gamma))
 }
 
 /// Maps the un-modified base gate (no adjoint/power/modifier controls) to a Cirq gate JSON
@@ -59,7 +64,7 @@ pub fn map_atomic_gate(
 /// Rotation gates (`rx`, `ry`, `rz`, `p`, `u1`, `cp`, `crx`, `cry`, `crz`) accept symbolic
 /// angles, producing sympy exponents. The universal gate `U`/`u2`/`cu` requires constant
 /// parameters (PhasedXZGate has no symbolic form).
-fn map_base_gate(name: &str, params: &[ParamExpr]) -> Option<(Value, Vec<ControlPolarity>)> {
+fn map_base_gate(name: &str, params: &[ParamExpr]) -> Option<(Value, Vec<ControlPolarity>, Option<f64>)> {
     let p0 = |idx: usize| params.get(idx).and_then(|e| e.as_const());
     let pi = std::f64::consts::PI;
     let pos = || vec![ControlPolarity::Pos];
@@ -75,69 +80,72 @@ fn map_base_gate(name: &str, params: &[ParamExpr]) -> Option<(Value, Vec<Control
         // Universal single-qubit gate U(θ,φ,λ) and aliases (require constant params).
         "U" | "u" | "u3" => {
             let (th, ph, lam) = (p0(0)?, p0(1)?, p0(2)?);
-            Some((phased_xz(th, ph, lam), vec![]))
+            Some((phased_xz(th, ph, lam), vec![], None))
         }
         "u2" => {
             // u2(φ,λ) = U(π/2, φ, λ)
             let (ph, lam) = (p0(0)?, p0(1)?);
-            Some((phased_xz(pi / 2.0, ph, lam), vec![]))
+            Some((phased_xz(pi / 2.0, ph, lam), vec![], None))
         }
         // Single-parameter rotations (symbolic angles allowed).
-        "rx" => rot("XPowGate", 0, -0.5).map(|g| (g, vec![])),
-        "ry" => rot("YPowGate", 0, -0.5).map(|g| (g, vec![])),
-        "rz" => rot("ZPowGate", 0, -0.5).map(|g| (g, vec![])),
-        "p" | "u1" | "phase" => rot("ZPowGate", 0, 0.0).map(|g| (g, vec![])),
+        "rx" => rot("XPowGate", 0, -0.5).map(|g| (g, vec![], None)),
+        "ry" => rot("YPowGate", 0, -0.5).map(|g| (g, vec![], None)),
+        "rz" => rot("ZPowGate", 0, -0.5).map(|g| (g, vec![], None)),
+        "p" | "u1" | "phase" => rot("ZPowGate", 0, 0.0).map(|g| (g, vec![], None)),
         // Pauli and Clifford single-qubit gates (with stdgates.inc global phases).
         "id" => Some((
             cirq_obj! {"cirq_type" => s("IdentityGate"), "num_qubits" => i(1)},
             vec![],
+            None,
         )),
         // x = e^{-iπ/2} U(π,0,π) = XPowGate(exponent=1, global_shift=-0.5)
-        "x" => Some((pow_gate("XPowGate", 1.0, -0.5), vec![])),
-        "y" => Some((pow_gate("YPowGate", 1.0, -0.5), vec![])),
-        "z" => Some((pow_gate("ZPowGate", 1.0, 0.0), vec![])),
-        "h" => Some((pow_gate("HPowGate", 1.0, -0.25), vec![])),
-        "s" => Some((pow_gate("ZPowGate", 0.5, 0.0), vec![])),
-        "sdg" => Some((pow_gate("ZPowGate", -0.5, 0.0), vec![])),
-        "t" => Some((pow_gate("ZPowGate", 0.25, 0.0), vec![])),
-        "tdg" => Some((pow_gate("ZPowGate", -0.25, 0.0), vec![])),
-        "sx" => Some((pow_gate("XPowGate", 0.5, -0.5), vec![])),
-        "sxdg" => Some((pow_gate("XPowGate", -0.5, -0.5), vec![])),
+        "x" => Some((pow_gate("XPowGate", 1.0, -0.5), vec![], None)),
+        "y" => Some((pow_gate("YPowGate", 1.0, -0.5), vec![], None)),
+        "z" => Some((pow_gate("ZPowGate", 1.0, 0.0), vec![], None)),
+        "h" => Some((pow_gate("HPowGate", 1.0, -0.25), vec![], None)),
+        "s" => Some((pow_gate("ZPowGate", 0.5, 0.0), vec![], None)),
+        "sdg" => Some((pow_gate("ZPowGate", -0.5, 0.0), vec![], None)),
+        "t" => Some((pow_gate("ZPowGate", 0.25, 0.0), vec![], None)),
+        "tdg" => Some((pow_gate("ZPowGate", -0.25, 0.0), vec![], None)),
+        "sx" => Some((pow_gate("XPowGate", 0.5, -0.5), vec![], None)),
+        "sxdg" => Some((pow_gate("XPowGate", -0.5, -0.5), vec![], None)),
         // Two-qubit gates. OpenQASM stdgates.inc defines cx/cy/ch/ccx as `ctrl @ <pauli>`,
         // so they inherit the underlying Pauli's global phase (x/y: gs=-0.5, h: gs=-0.25).
         // cz = ctrl @ z where z has gs=0, matching cirq's CZPowGate(1, gs=0).
-        "cx" | "CX" => Some((pow_gate("XPowGate", 1.0, -0.5), pos())),
-        "cy" => Some((pow_gate("YPowGate", 1.0, -0.5), pos())),
-        "cz" => Some((pow_gate("CZPowGate", 1.0, 0.0), vec![])),
-        "swap" => Some((pow_gate("SwapPowGate", 1.0, 0.0), vec![])),
-        "iswap" => Some((pow_gate("ISwapPowGate", 1.0, 0.0), vec![])),
+        "cx" | "CX" => Some((pow_gate("XPowGate", 1.0, -0.5), pos(), None)),
+        "cy" => Some((pow_gate("YPowGate", 1.0, -0.5), pos(), None)),
+        "cz" => Some((pow_gate("CZPowGate", 1.0, 0.0), vec![], None)),
+        "swap" => Some((pow_gate("SwapPowGate", 1.0, 0.0), vec![], None)),
+        "iswap" => Some((pow_gate("ISwapPowGate", 1.0, 0.0), vec![], None)),
         // Inherently controlled gates: base gate + one positive control.
-        "ch" => Some((pow_gate("HPowGate", 1.0, -0.25), pos())),
+        "ch" => Some((pow_gate("HPowGate", 1.0, -0.25), pos(), None)),
         "cp" | "cphase" | "crz" => {
             // cp(λ) = CPhase (gs=0); crz(λ) = CRZ (gs=-0.5).
             let angle = params.first()?;
             let exponent = angle_to_cirq_exponent(angle)?;
             let gs = if name == "cp" || name == "cphase" { 0.0 } else { -0.5 };
-            Some((pow_gate_dyn("ZPowGate", exponent, gs), pos()))
+            Some((pow_gate_dyn("ZPowGate", exponent, gs), pos(), None))
         }
         "crx" => {
             let angle = params.first()?;
             let exponent = angle_to_cirq_exponent(angle)?;
-            Some((pow_gate_dyn("XPowGate", exponent, -0.5), pos()))
+            Some((pow_gate_dyn("XPowGate", exponent, -0.5), pos(), None))
         }
         "cry" => {
             let angle = params.first()?;
             let exponent = angle_to_cirq_exponent(angle)?;
-            Some((pow_gate_dyn("YPowGate", exponent, -0.5), pos()))
+            Some((pow_gate_dyn("YPowGate", exponent, -0.5), pos(), None))
         }
         "cu" => {
             // cu(θ,φ,λ,γ) = p(γ) on control + ctrl @ U(θ,φ,λ) on (control, target).
-            // The p(γ) is emitted by the caller; here we build the controlled-U base.
+            // The p(γ) is emitted by the caller in its own moment; here we build the
+            // controlled-U base and carry γ through so the emitter can place it safely.
             let (th, ph, lam) = (p0(0)?, p0(1)?, p0(2)?);
-            Some((phased_xz(th, ph, lam), pos()))
+            let gamma = p0(3).filter(|g| *g != 0.0);
+            Some((phased_xz(th, ph, lam), pos(), gamma))
         }
-        "ccx" => Some((pow_gate("XPowGate", 1.0, -0.5), vec![ControlPolarity::Pos, ControlPolarity::Pos])),
-        "cswap" => Some((cirq_obj! {"cirq_type" => s("CSwapGate")}, vec![])),
+        "ccx" => Some((pow_gate("XPowGate", 1.0, -0.5), vec![ControlPolarity::Pos, ControlPolarity::Pos], None)),
+        "cswap" => Some((cirq_obj! {"cirq_type" => s("CSwapGate")}, vec![], None)),
         _ => None,
     }
 }
@@ -186,6 +194,7 @@ fn apply_modifiers(
     modifiers: &GateModifiers,
     name: &str,
     inherent_controls: Vec<ControlPolarity>,
+    cu_gamma: Option<f64>,
 ) -> Result<MappedGate, String> {
     let mut gate = base;
     let mut pre_control_ops = Vec::new();
@@ -238,6 +247,7 @@ fn apply_modifiers(
         controls,
         pre_control_ops,
         global_phase_compensation,
+        cu_gamma,
     })
 }
 
@@ -272,7 +282,7 @@ fn phased_xz(th: f64, ph: f64, lam: f64) -> Value {
     }
 }
 
-fn pow_gate(cirq_type: &str, exponent: f64, global_shift: f64) -> Value {
+pub fn pow_gate(cirq_type: &str, exponent: f64, global_shift: f64) -> Value {
     cirq_obj! {
         "cirq_type" => s(cirq_type),
         "exponent" => f(exponent),

@@ -93,7 +93,7 @@ mod tests {
             qubit[2] q;
             rx(0.5 q[0];
             h q[0];
-            cx q[0], ;
+            cx q[0] q[1];
             reset q[1];
         "#;
         let parsed = parse_qasm3_source(bad);
@@ -104,6 +104,22 @@ mod tests {
             .stmts
             .iter()
             .any(|s| matches!(s, ast::Stmt::Reset { .. })));
+    }
+
+    #[test]
+    fn accepts_trailing_commas_in_operand_and_param_lists() {
+        let src = r#"
+            OPENQASM 3.0;
+            qubit[2] q;
+            cx q[0], q[1],;
+            cu(0.5,0.7,0.9,1.1,) q[0], q[1],;
+            barrier q[0], q[1],;
+            delay[10ns] q[0], q[1],;
+            gate myg(a, b,) c, d, { h c; rx(a) d; }
+            myg(0.1, 0.2) q[0], q[1],;
+        "#;
+        let parsed = parse_qasm3_source(src);
+        assert!(parsed.errors.is_empty(), "unexpected errors: {:?}", parsed.errors);
     }
 
     #[test]

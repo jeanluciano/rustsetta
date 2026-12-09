@@ -205,6 +205,25 @@ def test_qiskit_builder_modifiers():
     assert len(op_names) >= 2
 
 
+
+def test_qiskit_builder_if_else():
+    qc = rustsetta.build_qiskit_circuit(
+        'OPENQASM 3.0;\ninclude "stdgates.inc";\nqubit[1] q;\nbit[1] c;\nc = measure q;\nif (c) { x q; } else { y q; }\n'
+    )
+    # The conditional must be a single if_else instruction, NOT both bodies composed
+    # unconditionally (the old lossy fallback ran both).
+    top_ops = [inst.operation.name for inst in qc.data]
+    assert "if_else" in top_ops
+    assert "x" not in top_ops and "y" not in top_ops
+
+
+def test_qiskit_builder_if_else_register_condition():
+    qc = rustsetta.build_qiskit_circuit(
+        'OPENQASM 3.0;\ninclude "stdgates.inc";\nqubit[2] q;\nbit[2] c;\nc = measure q;\nif (c == 2) { x q[0]; }\n'
+    )
+    assert any(inst.operation.name == "if_else" for inst in qc.data)
+
+
 def test_qiskit_circuit_simulates():
     from qiskit.quantum_info import Statevector
 

@@ -107,6 +107,12 @@ def main() -> int:
         "cp(0.6) q[0], q[1];": (cirq.unitary(cirq.ControlledGate(cirq.ZPowGate(exponent=0.6 / PI, global_shift=0.0))), 2),
         "crz(0.6) q[0], q[1];": (cirq.unitary(cirq.ControlledGate(cirq.ZPowGate(exponent=0.6 / PI, global_shift=-0.5))), 2),
         "crx(0.6) q[0], q[1];": (cirq.unitary(cirq.ControlledGate(cirq.XPowGate(exponent=0.6 / PI, global_shift=-0.5))), 2),
+        # cu(θ,φ,λ,γ) = p(γ) on control ⊗ I, then ctrl@U(θ,φ,λ) on (control, target).
+        "cu(0.5,0.7,0.9,1.1) q[0], q[1];": (
+            np.kron(np.diag([1, np.exp(1j * 1.1)]), np.eye(2))
+            @ cirq.unitary(cirq.ControlledGate(cirq.MatrixGate(U(0.5, 0.7, 0.9)))),
+            2,
+        ),
     }
     for body, (expected, nq) in cases_2q.items():
         qasm = f'OPENQASM 3.0;\ninclude "stdgates.inc";\nqubit[{nq}] q;\n{body}\n'

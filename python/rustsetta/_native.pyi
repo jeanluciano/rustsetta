@@ -70,19 +70,3 @@ class CircuitIr:
         """
         ...
 
-def compile_ir(source: str) -> CircuitIr:
-    """Lower OpenQASM 3.0 source to a CircuitIr wrapper."""
-    ...
-
-def to_stim(source: str, allow_non_clifford_toffoli: bool = ...) -> str:
-    """Lower OpenQASM 3.0 source and emit a Stim ASCII circuit string."""
-    ...
-
-def lint_neutral_atom(
-    source: str,
-    atom_positions: List[tuple],
-    blockade_radius_um: float,
-    max_idle_ns: float,
-) -> List[Dict[str, Any]]:
-    """Lint a circuit against neutral-atom hardware constraints."""
-    ...

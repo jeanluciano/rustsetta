@@ -30,6 +30,8 @@ enum ConstVal {
     Int(i64),
     Float(f64),
     Bool(bool),
+    /// Bitstring literal (e.g. `"1010"`), tracked with its declared width.
+    BitString { value: u64, width: u32 },
 }
 
 impl ConstVal {
@@ -37,8 +39,17 @@ impl ConstVal {
         match self {
             Self::Int(i) => Some(i as f64),
             Self::Float(f) => Some(f),
-            Self::Bool(_) => None,
+            Self::Bool(_) | Self::BitString { .. } => None,
         }
+    }
+}
+
+fn const_variant_name(v: ConstVal) -> &'static str {
+    match v {
+        ConstVal::Int(_) => "integer",
+        ConstVal::Float(_) => "floating-point",
+        ConstVal::Bool(_) => "boolean",
+        ConstVal::BitString { .. } => "bitstring",
     }
 }
 
@@ -140,6 +151,10 @@ struct Lowerer<'a> {
 
     qubit_env: HashMap<String, Vec<QubitId>>,
     clbit_env: HashMap<String, Vec<ClbitId>>,
+    /// Compile-time constant values of individual classical bits, populated by
+    /// bitstring initializers (`bit[4] c = "1010";`). Removed on measurement so a
+    /// later `if` on the same bit does not fold against a stale constant.
+    clbit_const_env: HashMap<ClbitId, bool>,
     const_env: HashMap<String, ConstVal>,
     param_env: HashMap<String, ParamExpr>,
     input_names: HashSet<String>,
@@ -170,6 +185,7 @@ impl<'a> Lowerer<'a> {
             global_phase: ParamExpr::zero(),
             qubit_env: HashMap::new(),
             clbit_env: HashMap::new(),
+            clbit_const_env: HashMap::new(),
             const_env: HashMap::new(),
             param_env: HashMap::new(),
             input_names: HashSet::new(),
@@ -679,6 +695,41 @@ impl<'a> Lowerer<'a> {
                 if let Some(ClassicalInit::Measure(op)) = init {
                     let qs = self.resolve_gate_operand(op)?;
                     self.emit_measurements(&qs, Some(&wires), span, out)?;
+                } else if let Some(ClassicalInit::Expr(expr)) = init {
+                    let val = self.eval_const_val(expr)?;
+                    match val {
+                        ConstVal::BitString { value, width } => {
+                            if width != len {
+                                return Err(self.err(
+                                    "E004",
+                                    format!(
+                                        "bitstring width {width} does not match register width {len}"
+                                    ),
+                                    span,
+                                    None,
+                                ));
+                            }
+                            // Little-endian: rightmost char = index 0 = LSB.
+                            for i in 0..len {
+                                let bit = ((value >> i) & 1) != 0;
+                                self.clbit_const_env.insert(wires[i as usize], bit);
+                            }
+                        }
+                        ConstVal::Bool(b) if len == 1 => {
+                            self.clbit_const_env.insert(wires[0], b);
+                        }
+                        other => {
+                            return Err(self.err(
+                                "E004",
+                                format!(
+                                    "cannot initialize a bit register with a {} value",
+                                    const_variant_name(other)
+                                ),
+                                span,
+                                None,
+                            ));
+                        }
+                    }
                 }
                 Ok(())
             }
@@ -720,10 +771,10 @@ impl<'a> Lowerer<'a> {
             return Ok(1);
         };
         let n = self.eval_const_i64(expr, &format!("{label} register size"))?;
-        if n <= 0 {
+        if n < 0 {
             return Err(self.err(
                 "E003",
-                format!("{label} register width must be positive, got {n}"),
+                format!("{label} register width must be non-negative, got {n}"),
                 expr.span(),
                 None,
             ));
@@ -768,6 +819,8 @@ impl<'a> Lowerer<'a> {
                     },
                     span,
                 )?;
+                // Measured bits are no longer compile-time constants.
+                self.clbit_const_env.remove(&c);
             }
         } else {
             for &q in qubits {
@@ -1645,6 +1698,14 @@ impl<'a> Lowerer<'a> {
                 let rhs_int = match self.eval_const_val(val_side)? {
                     ConstVal::Int(i) => i,
                     ConstVal::Bool(b) => i64::from(b),
+                    ConstVal::BitString { .. } => {
+                        return Err(self.err(
+                            "E004",
+                            "cannot compare classical bit register against a bitstring literal",
+                            val_side.span(),
+                            None,
+                        ))
+                    }
                     ConstVal::Float(_) => {
                         return Err(self.err(
                             "E004",
@@ -1779,6 +1840,12 @@ impl<'a> Lowerer<'a> {
                 expr.span(),
                 None,
             )),
+            ConstVal::BitString { .. } => Err(self.err(
+                "E003",
+                format!("{purpose} must be an integer constant, found bitstring"),
+                expr.span(),
+                None,
+            )),
         }
     }
 
@@ -1790,6 +1857,14 @@ impl<'a> Lowerer<'a> {
             Expr::Ident(id) => {
                 if let Some(&val) = self.const_env.get(&id.name) {
                     return Ok(val);
+                }
+                // A single-bit register initialized to a constant folds in `if (c)`.
+                if let Some(wires) = self.clbit_env.get(&id.name) {
+                    if wires.len() == 1 {
+                        if let Some(&b) = self.clbit_const_env.get(&wires[0]) {
+                            return Ok(ConstVal::Bool(b));
+                        }
+                    }
                 }
                 match id.name.as_str() {
                     "pi" | "π" => Ok(ConstVal::Float(std::f64::consts::PI)),
@@ -1934,6 +2009,76 @@ impl<'a> Lowerer<'a> {
             Expr::Call { callee, args, span } => {
                 let val = self.eval_math_intrinsic(&callee.name, args, *span)?;
                 Ok(ConstVal::Float(val))
+            }
+            Expr::StringLit { value, span } => {
+                // Bitstring literal: strip `_` separators, validate 0/1 only.
+                let cleaned: String = value.chars().filter(|&c| c != '_').collect();
+                if cleaned.is_empty() || !cleaned.chars().all(|c| c == '0' || c == '1') {
+                    return Err(self.err(
+                        "E004",
+                        "bitstring literal must contain only 0 and 1",
+                        *span,
+                        None,
+                    ));
+                }
+                let width = cleaned.len() as u32;
+                if width > 64 {
+                    return Err(self.err(
+                        "E007",
+                        format!("bitstring width {width} exceeds 64-bit constant limit"),
+                        *span,
+                        None,
+                    ));
+                }
+                let value = u64::from_str_radix(&cleaned, 2)
+                    .map_err(|_| self.err("E004", "invalid bitstring literal", *span, None))?;
+                Ok(ConstVal::BitString { value, width })
+            }
+            Expr::Index {
+                target,
+                index,
+                span,
+            } => {
+                // Fold a single-bit index into a constant when the bit's value is known.
+                if let (Expr::Ident(id), IndexItem::Single(idx_expr)) =
+                    (target.as_ref(), index.as_ref())
+                {
+                    let wires = self.clbit_env.get(&id.name).ok_or_else(|| {
+                        self.err(
+                            "E004",
+                            format!("unbound classical bit register '{}'", id.name),
+                            id.span,
+                            None,
+                        )
+                    })?;
+                    let idx = self.eval_const_i64(idx_expr, "classical bit index")?;
+                    if idx < 0 || idx >= wires.len() as i64 {
+                        return Err(self.err(
+                            "E003",
+                            format!(
+                                "classical bit index {idx} out of bounds for register of length {}",
+                                wires.len()
+                            ),
+                            idx_expr.span(),
+                            None,
+                        ));
+                    }
+                    return match self.clbit_const_env.get(&wires[idx as usize]) {
+                        Some(&b) => Ok(ConstVal::Bool(b)),
+                        None => Err(self.err(
+                            "E006",
+                            "classical bit is not a compile-time constant",
+                            *span,
+                            None,
+                        )),
+                    };
+                }
+                Err(self.err(
+                    "E006",
+                    "expression cannot be evaluated as a compile-time constant",
+                    *span,
+                    None,
+                ))
             }
             other => Err(self.err(
                 "E006",
