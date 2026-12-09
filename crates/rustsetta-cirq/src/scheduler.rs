@@ -5,13 +5,11 @@
 //! index at which each wire is still free. Placing an operation is a max over its wires'
 //! frontiers; updating is a single pass over the operation's wires.
 
-use rustsetta_ir::{CircuitIr, ClbitId, Instruction, QubitId};
+use rustsetta_ir::{ClbitId, Instruction, QubitId};
 
-/// A scheduled operation together with the moment index it was placed in.
+/// A scheduled operation.
 #[derive(Debug, Clone)]
 pub struct ScheduledOp {
-    /// Moment index (0-based, relative to the block's base) this operation occupies.
-    pub moment: usize,
     /// The IR instruction.
     pub instruction: Instruction,
 }
@@ -106,18 +104,6 @@ impl CausalScheduler {
         }
     }
 
-    /// Runs the full scheduling pass over a circuit's instruction list.
-    ///
-    /// Returns one `Vec<ScheduledOp>` per moment, dense up to the highest moment used.
-    pub fn schedule(ir: &CircuitIr) -> Vec<Vec<ScheduledOp>> {
-        let mut scheduler = CausalScheduler::new(ir.num_qubits, ir.num_clbits);
-        let mut moments = schedule_block(&mut scheduler, &ir.instructions);
-        // Pad to the highest moment index actually used (push_op may exceed num_moments
-        // when an IfElse or barrier is placed beyond the last `place()` call).
-        let target = moments.len().max(scheduler.num_moments());
-        moments.resize_with(target, Vec::new);
-        moments
-    }
 }
 
 /// Schedules a block of instructions, returning moments relative to the block's base (0).
@@ -197,9 +183,6 @@ fn push_op(moments: &mut Vec<Vec<ScheduledOp>>, m: usize, instruction: Instructi
     if moments.len() <= m {
         moments.resize_with(m + 1, Vec::new);
     }
-    moments[m].push(ScheduledOp {
-        moment: m,
-        instruction,
-    });
+    moments[m].push(ScheduledOp { instruction });
 }
 
