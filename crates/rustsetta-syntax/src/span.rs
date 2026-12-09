@@ -1,7 +1,5 @@
 use serde::{Deserialize, Serialize};
 
-/// Identifies a source buffer in a [`SourceMap`].
-/// `FileId(0)` is always the user's primary OpenQASM 3.0 input.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 pub struct FileId(pub u16);
 
@@ -116,8 +114,18 @@ impl SourceMap {
         map
     }
 
+    /// Registers a source buffer and returns its [`FileId`].
+    ///
+    /// # Panics
+    ///
+    /// Panics if more than `u16::MAX` (65,535) files have already been registered,
+    /// since [`FileId`] is a `u16`. OpenQASM programs with that many includes are
+    /// not realistic; the panic documents the bound rather than truncating silently.
     pub fn add_file(&mut self, name: impl Into<String>, source: impl Into<String>) -> FileId {
-        let id = FileId(self.files.len() as u16);
+        let id = FileId(
+            u16::try_from(self.files.len())
+                .expect("SourceMap supports at most u16::MAX files"),
+        );
         self.files.push(SourceFile::new(id, name, source));
         id
     }
