@@ -71,18 +71,18 @@ use std::fmt::Write;
 pub enum StimEmitError {
     /// The gate is outside the Clifford group (e.g. `t`, `rz(0.3)`, `ccx`), or a
     /// residual `ctrl @` modifier could not be folded into a 2-qubit primitive.
-    #[error("Non-Clifford gate '{0}' cannot be represented in Stim")]
+    #[error("non-Clifford gate '{0}' cannot be represented in Stim")]
     NonCliffordGate(String),
     /// A gate angle or `pow(k)` modifier is symbolic / unbound. Stim circuits must be
     /// fully concrete; bind the parameter before emitting.
-    #[error("Symbolic parameter in gate '{0}' must be bound before Stim emission")]
+    #[error("symbolic parameter in gate '{0}' must be bound before Stim emission")]
     SymbolicParam(String),
     /// The circuit contains classical branching (`IfElse`). Stim expresses feedback via
     /// Pauli operators and `MR`, not arbitrary control flow.
     #[error("Stim does not support arbitrary classical branching (IfElse); use Pauli feedback or MR")]
     UnsupportedControlFlow,
     /// An underlying `std::fmt::Write` failure (should not occur for `String` output).
-    #[error("Formatting error: {0}")]
+    #[error("formatting error: {0}")]
     Fmt(#[from] std::fmt::Error),
 }
 
