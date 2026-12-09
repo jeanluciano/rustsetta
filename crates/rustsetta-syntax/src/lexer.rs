@@ -55,7 +55,6 @@ impl<'a> Lexer<'a> {
                 continue;
             }
 
-            // Comments
             if ch == '/' && self.peek_second_char() == Some('/') {
                 self.pos += 2;
                 while let Some(c) = self.peek_char() {
@@ -87,13 +86,13 @@ impl<'a> Lexer<'a> {
                 continue;
             }
 
-            // String literals
+
             if ch == '"' || ch == '\'' {
                 self.lex_string(ch);
                 continue;
             }
 
-            // Hardware qubits: `$0`, `$12`
+
             if ch == '$' {
                 self.bump();
                 let digit_start = self.pos;
@@ -131,7 +130,6 @@ impl<'a> Lexer<'a> {
                 continue;
             }
 
-            // Identifiers & keywords
             if is_ident_start(ch) {
                 self.bump();
                 while let Some(c) = self.peek_char() {
@@ -148,7 +146,6 @@ impl<'a> Lexer<'a> {
                 continue;
             }
 
-            // Punctuation & operators
             self.bump();
             let kind = match ch {
                 ';' => TokenKind::Semi,
@@ -263,6 +260,12 @@ impl<'a> Lexer<'a> {
         });
     }
 
+    /// Lexes a string literal.
+    ///
+    /// Recognizes the escapes `\n \t \r \\ \" \'`. The OpenQASM 3 grammar does not
+    /// define string escapes, so an unknown escape (e.g. `\q`) is preserved verbatim
+    /// (backslash + character) rather than rejected — a deliberate leniency, not a
+    /// spec compliance claim.
     fn lex_string(&mut self, quote: char) {
         let start = self.pos;
         self.bump(); // opening quote
