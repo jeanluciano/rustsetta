@@ -31,6 +31,8 @@ gate swap a, b { cx a, b; cx b, a; cx a, b; }
 gate ccx a, b, c { ctrl(2) @ x a, b, c; }
 gate cswap a, b, c { ctrl @ swap a, b, c; }
 gate u1(λ) a { p(λ) a; }
+gate phase(λ) a { p(λ) a; }
+gate cphase(λ) c, t { cp(λ) c, t; }
 gate u2(φ, λ) a { gphase(-(φ+λ)/2); U(π/2, φ, λ) a; }
 gate u3(θ, φ, λ) a { gphase(-(φ+λ)/2); U(θ, φ, λ) a; }
 gate u(θ, φ, λ) a { U(θ, φ, λ) a; }

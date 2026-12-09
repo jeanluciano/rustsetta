@@ -14,10 +14,10 @@ pub fn atomic_stdgate_arity(name: &str) -> Option<(usize, usize)> {
     let arity = match name {
         "U" | "u" | "u3" => (3, 1),
         "u2" => (2, 1),
-        "u1" | "p" | "rx" | "ry" | "rz" => (1, 1),
+        "u1" | "p" | "phase" | "rx" | "ry" | "rz" => (1, 1),
         "id" | "x" | "y" | "z" | "h" | "s" | "sdg" | "t" | "tdg" | "sx" | "sxdg" => (0, 1),
         "cx" | "CX" | "cy" | "cz" | "ch" | "swap" | "iswap" => (0, 2),
-        "cp" | "crx" | "cry" | "crz" => (1, 2),
+        "cp" | "cphase" | "crx" | "cry" | "crz" => (1, 2),
         "cu" => (4, 2),
         "ccx" | "cswap" => (0, 3),
         _ => return None,

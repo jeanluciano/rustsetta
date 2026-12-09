@@ -86,7 +86,7 @@ fn map_base_gate(name: &str, params: &[ParamExpr]) -> Option<(Value, Vec<Control
         "rx" => rot("XPowGate", 0, -0.5).map(|g| (g, vec![])),
         "ry" => rot("YPowGate", 0, -0.5).map(|g| (g, vec![])),
         "rz" => rot("ZPowGate", 0, -0.5).map(|g| (g, vec![])),
-        "p" | "u1" => rot("ZPowGate", 0, 0.0).map(|g| (g, vec![])),
+        "p" | "u1" | "phase" => rot("ZPowGate", 0, 0.0).map(|g| (g, vec![])),
         // Pauli and Clifford single-qubit gates (with stdgates.inc global phases).
         "id" => Some((
             cirq_obj! {"cirq_type" => s("IdentityGate"), "num_qubits" => i(1)},
@@ -113,11 +113,11 @@ fn map_base_gate(name: &str, params: &[ParamExpr]) -> Option<(Value, Vec<Control
         "iswap" => Some((pow_gate("ISwapPowGate", 1.0, 0.0), vec![])),
         // Inherently controlled gates: base gate + one positive control.
         "ch" => Some((pow_gate("HPowGate", 1.0, -0.25), pos())),
-        "cp" | "crz" => {
+        "cp" | "cphase" | "crz" => {
             // cp(λ) = CPhase (gs=0); crz(λ) = CRZ (gs=-0.5).
             let angle = params.first()?;
             let exponent = angle_to_cirq_exponent(angle)?;
-            let gs = if name == "cp" { 0.0 } else { -0.5 };
+            let gs = if name == "cp" || name == "cphase" { 0.0 } else { -0.5 };
             Some((pow_gate_dyn("ZPowGate", exponent, gs), pos()))
         }
         "crx" => {
