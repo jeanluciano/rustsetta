@@ -121,6 +121,23 @@ fn lint_block(
                 touched_qubits.extend(qubits.iter().copied());
             }
             Instruction::Barrier { .. } => {}
+            Instruction::Box { body, .. } => {
+                lint_block(
+                    body,
+                    basis_gates,
+                    source_map,
+                    touched_qubits,
+                    measured_qubits,
+                    seen_keys,
+                    diags,
+                );
+            }
+            Instruction::Nop { .. }
+            | Instruction::End { .. }
+            | Instruction::Output { .. }
+            | Instruction::DefcalGrammar { .. }
+            | Instruction::CalBlock { .. }
+            | Instruction::PulseDefcal { .. } => {}
             Instruction::IfElse {
                 then_body,
                 else_body,

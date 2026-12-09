@@ -20,3 +20,9 @@ result/
 
 # Jupyter
 .ipynb_checkpoints/
+
+# Lean 4 build artifacts
+verification/.lake/
+
+# Lean 4 build artifacts
+verification/.lake/

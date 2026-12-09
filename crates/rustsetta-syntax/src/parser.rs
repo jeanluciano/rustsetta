@@ -160,6 +160,13 @@ impl Parser {
 
         let mut stmts = Vec::new();
         while !self.at_eof() {
+            // Skip compiler directives / annotations that stand alone at the
+            // top level (they produce no statement). `parse_stmt` also skips
+            // them for nested contexts, but the top-level loop must not call
+            // `parse_stmt` on a bare directive followed by EOF.
+            if self.skip_directives() {
+                continue;
+            }
             match self.parse_stmt() {
                 Ok(stmt) => stmts.push(stmt),
                 Err(()) => self.synchronize(),
@@ -222,7 +229,28 @@ impl Parser {
         })
     }
 
+    /// Consumes any run of `#pragma` / `@annotation` directives at the current
+    /// position, returning `true` if at least one was consumed. Used by the
+    /// top-level program loop (so a bare directive before EOF does not error)
+    /// and by `parse_stmt` (so nested contexts skip them too).
+    fn skip_directives(&mut self) -> bool {
+        let mut skipped = false;
+        loop {
+            // `#pragma ...` and `@annotation ...` both lex to a single token
+            // carrying the rest-of-line payload; skip them wholesale.
+            if matches!(self.peek_kind(), TokenKind::Pragma(_) | TokenKind::Annotation(_)) {
+                self.bump();
+                skipped = true;
+                continue;
+            }
+            break;
+        }
+        skipped
+    }
+
     fn parse_stmt(&mut self) -> Result<Stmt, ()> {
+        // Skip compiler directives and annotations before the statement itself.
+        self.skip_directives();
         match self.peek_kind() {
             TokenKind::Include => self.parse_include(),
             TokenKind::Qubit => self.parse_quantum_decl(),
@@ -248,14 +276,35 @@ impl Parser {
             TokenKind::Inv | TokenKind::Pow | TokenKind::Ctrl | TokenKind::NegCtrl => {
                 self.parse_modified_call_or_gphase()
             }
-            TokenKind::While
-            | TokenKind::Switch
-            | TokenKind::Def
-            | TokenKind::Output
-            | TokenKind::Nop
-            | TokenKind::Box
-            | TokenKind::Break
-            | TokenKind::Continue => self.parse_unsupported_construct(),
+            TokenKind::End => {
+                let start = self.bump();
+                let semi = self.expect(&TokenKind::Semi)?;
+                Ok(Stmt::End {
+                    span: start.span.merge(semi.span),
+                })
+            }
+            TokenKind::Nop => self.parse_nop_stmt(),
+            TokenKind::Box => self.parse_box_stmt(),
+            TokenKind::Break => {
+                let start = self.bump();
+                let semi = self.expect(&TokenKind::Semi)?;
+                Ok(Stmt::Break {
+                    span: start.span.merge(semi.span),
+                })
+            }
+            TokenKind::Continue => {
+                let start = self.bump();
+                let semi = self.expect(&TokenKind::Semi)?;
+                Ok(Stmt::Continue {
+                    span: start.span.merge(semi.span),
+                })
+            }
+            TokenKind::Output => self.parse_output_decl(),
+            TokenKind::Qreg => self.parse_qreg_decl(),
+            TokenKind::Creg => self.parse_creg_decl(),
+            TokenKind::While | TokenKind::Switch | TokenKind::Def => {
+                self.parse_unsupported_construct()
+            }
             TokenKind::Ident(_) => {
                 if self.looks_like_assignment() {
                     self.parse_assign_stmt()
@@ -717,6 +766,103 @@ impl Parser {
         Ok(Stmt::Barrier {
             operands,
             span: kw.span.merge(semi.span),
+        })
+    }
+
+    fn parse_nop_stmt(&mut self) -> Result<Stmt, ()> {
+        let kw = self.bump(); // nop
+        let mut operands = Vec::new();
+        if !matches!(self.peek_kind(), TokenKind::Semi) {
+            loop {
+                operands.push(self.parse_gate_operand()?);
+                if self.eat(&TokenKind::Comma).is_none() {
+                    break;
+                }
+                if matches!(self.peek_kind(), TokenKind::Semi) {
+                    break;
+                }
+            }
+        }
+        let semi = self.expect(&TokenKind::Semi)?;
+        Ok(Stmt::Nop {
+            operands,
+            span: kw.span.merge(semi.span),
+        })
+    }
+
+    fn parse_box_stmt(&mut self) -> Result<Stmt, ()> {
+        let kw = self.bump(); // box
+        // Optional designator: `box [N] { ... }` — parsed and discarded.
+        let label = if self.eat(&TokenKind::LBracket).is_some() {
+            let expr = self.parse_expr()?;
+            self.expect(&TokenKind::RBracket)?;
+            Some(expr)
+        } else {
+            None
+        };
+        let (body, end_span) = self.parse_braced_block()?;
+        Ok(Stmt::Box {
+            label,
+            body,
+            span: kw.span.merge(end_span),
+        })
+    }
+
+    fn parse_output_decl(&mut self) -> Result<Stmt, ()> {
+        let kw = self.bump(); // output
+        let ty = self.parse_type_spec()?;
+        let name = self.expect_ident()?;
+        let semi = self.expect(&TokenKind::Semi)?;
+        Ok(Stmt::OutputDecl {
+            ty,
+            name,
+            span: kw.span.merge(semi.span),
+        })
+    }
+
+    fn parse_qreg_decl(&mut self) -> Result<Stmt, ()> {
+        let kw = self.bump(); // qreg
+        let name = self.expect_ident()?;
+        let designator = if self.eat(&TokenKind::LBracket).is_some() {
+            let expr = self.parse_expr()?;
+            self.expect(&TokenKind::RBracket)?;
+            Some(expr)
+        } else {
+            None
+        };
+        let semi = self.expect(&TokenKind::Semi)?;
+        let ty_span = kw.span.merge(semi.span);
+        let ty = TypeSpec {
+            scalar: ScalarType::Qubit,
+            designator,
+            span: ty_span,
+        };
+        Ok(Stmt::QuantumDecl { ty, name, span: ty_span })
+    }
+
+    fn parse_creg_decl(&mut self) -> Result<Stmt, ()> {
+        let kw = self.bump(); // creg
+        let name = self.expect_ident()?;
+        let designator = if self.eat(&TokenKind::LBracket).is_some() {
+            let expr = self.parse_expr()?;
+            self.expect(&TokenKind::RBracket)?;
+            Some(expr)
+        } else {
+            None
+        };
+        let semi = self.expect(&TokenKind::Semi)?;
+        let ty_span = kw.span.merge(semi.span);
+        let ty = TypeSpec {
+            scalar: ScalarType::Bit,
+            designator,
+            span: ty_span,
+        };
+        Ok(Stmt::ClassicalDecl {
+            is_const: false,
+            ty,
+            name,
+            init: None,
+            span: ty_span,
         })
     }
 

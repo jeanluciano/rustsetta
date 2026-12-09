@@ -84,6 +84,9 @@ pub enum StimEmitError {
     /// An underlying `std::fmt::Write` failure (should not occur for `String` output).
     #[error("formatting error: {0}")]
     Fmt(#[from] std::fmt::Error),
+    /// A construct that parses and lowers but has no Stim representation.
+    #[error("construct '{0}' is not supported by the Stim emitter")]
+    UnsupportedConstruct(String),
 }
 
 /// Options controlling Stim emission behaviour.
@@ -176,6 +179,27 @@ pub fn to_stim_circuit_with(
             Instruction::IfElse { .. } => return Err(StimEmitError::UnsupportedControlFlow),
             Instruction::DefcalStub { name, .. } => {
                 return Err(StimEmitError::NonCliffordGate(format!("defcal:{name}")))
+            }
+            Instruction::Nop { .. } => {
+                return Err(StimEmitError::UnsupportedConstruct("nop".to_string()))
+            }
+            Instruction::Box { .. } => {
+                return Err(StimEmitError::UnsupportedConstruct("box".to_string()))
+            }
+            Instruction::End { .. } => {
+                return Err(StimEmitError::UnsupportedConstruct("end".to_string()))
+            }
+            Instruction::Output { .. } => {
+                return Err(StimEmitError::UnsupportedConstruct("output".to_string()))
+            }
+            Instruction::DefcalGrammar { .. } => {
+                return Err(StimEmitError::UnsupportedConstruct("defcalgrammar".to_string()))
+            }
+            Instruction::CalBlock { .. } => {
+                return Err(StimEmitError::UnsupportedConstruct("calblock".to_string()))
+            }
+            Instruction::PulseDefcal { .. } => {
+                return Err(StimEmitError::UnsupportedConstruct("pulsedecal".to_string()))
             }
         }
     }

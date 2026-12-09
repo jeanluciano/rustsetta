@@ -5,12 +5,16 @@ pub mod ir;
 pub mod lint;
 pub mod lower;
 pub mod neutral_atom;
+pub mod scalar_kernel;
 pub mod validate;
 
 pub use diag::{Diagnostic, LintReport, Severity};
 pub use ir::{
-    CircuitIr, ClassicalCondition, ClbitId, CompileLimits, ControlPolarity, Duration,
+    CircuitIr, ClassicalCondition, ClbitId, CompileLimits, ConstVal, ControlPolarity, Duration,
     GateModifiers, InputParamDecl, Instruction, ParamExpr, QubitId, RegisterDecl, TimeUnit,
+};
+pub use scalar_kernel::{
+    ScalarBinOp, ScalarCastTarget, ScalarError, ScalarUnaryOp, ScalarVal,
 };
 pub use neutral_atom::{lint_neutral_atom, NeutralAtomConfig};
 pub use lint::{lint_source, lint_source_with_limits};

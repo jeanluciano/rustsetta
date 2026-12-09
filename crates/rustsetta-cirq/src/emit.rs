@@ -34,6 +34,9 @@ pub enum CirqEmitError {
     /// The emitted JSON object graph failed to serialize to a string.
     #[error("failed to serialize circuit JSON: {reason}")]
     Serialization { reason: String },
+    /// A construct that parses and lowers but has no Cirq representation yet.
+    #[error("construct '{construct}' is not supported by the Cirq emitter: {reason}")]
+    UnsupportedConstruct { construct: String, reason: String },
 }
 /// Emits a [`CircuitIr`] as a Cirq native JSON string.
 pub fn emit_circuit_json(ir: &CircuitIr) -> Result<String, CirqEmitError> {
@@ -163,6 +166,48 @@ fn emit_instruction_into(
         }
         Instruction::DefcalStub { .. } => {
             // defcal stubs are calibration metadata with no unitary semantics; emit nothing.
+        }
+        Instruction::Nop { .. } => {
+            return Err(CirqEmitError::UnsupportedConstruct {
+                construct: "nop".to_string(),
+                reason: "no-op nodes have no Cirq representation".to_string(),
+            });
+        }
+        Instruction::Box { .. } => {
+            return Err(CirqEmitError::UnsupportedConstruct {
+                construct: "box".to_string(),
+                reason: "box containers are not representable in Cirq v0.1".to_string(),
+            });
+        }
+        Instruction::End { .. } => {
+            return Err(CirqEmitError::UnsupportedConstruct {
+                construct: "end".to_string(),
+                reason: "end statements have no Cirq representation".to_string(),
+            });
+        }
+        Instruction::Output { .. } => {
+            return Err(CirqEmitError::UnsupportedConstruct {
+                construct: "output".to_string(),
+                reason: "output declarations have no Cirq representation".to_string(),
+            });
+        }
+        Instruction::DefcalGrammar { .. } => {
+            return Err(CirqEmitError::UnsupportedConstruct {
+                construct: "defcalgrammar".to_string(),
+                reason: "defcal grammar is not representable in Cirq v0.1".to_string(),
+            });
+        }
+        Instruction::CalBlock { .. } => {
+            return Err(CirqEmitError::UnsupportedConstruct {
+                construct: "calblock".to_string(),
+                reason: "calibration blocks have no Cirq representation".to_string(),
+            });
+        }
+        Instruction::PulseDefcal { .. } => {
+            return Err(CirqEmitError::UnsupportedConstruct {
+                construct: "pulsedecal".to_string(),
+                reason: "pulse defcals are not representable in Cirq v0.1".to_string(),
+            });
         }
     }
     Ok(())

@@ -94,6 +94,19 @@ fn param_expr_to_py(expr: &ParamExpr) -> Value {
     }
 }
 
+/// Builds a Python dict from a [`ConstVal`].
+///
+/// Tagged by `"kind"`: `int`/`float`/`bool` carry `value`; `bitstring` carries
+/// `value` and `width`.
+fn const_val_to_py(value: &rustsetta_ir::ConstVal) -> Value {
+    match *value {
+        rustsetta_ir::ConstVal::Int(v) => serde_json::json!({"kind": "int", "value": v}),
+        rustsetta_ir::ConstVal::Float(v) => serde_json::json!({"kind": "float", "value": v}),
+        rustsetta_ir::ConstVal::Bool(v) => serde_json::json!({"kind": "bool", "value": v}),
+        rustsetta_ir::ConstVal::BitString { value, width } => serde_json::json!({"kind": "bitstring", "value": value, "width": width}),
+    }
+}
+
 /// Builds a Python dict from an [`Instruction`].
 ///
 /// Tagged by `"op"` (`gate`/`measure`/`reset`/`barrier`/`delay`/`if_else`/`defcal_stub`).
@@ -147,6 +160,35 @@ fn instruction_to_py(instr: &Instruction) -> Value {
             "op": "defcal_stub",
             "name": name,
             "qubits": qubits,
+        }),
+        Instruction::Nop { .. } => serde_json::json!({
+            "op": "nop",
+        }),
+        Instruction::Box { body, .. } => serde_json::json!({
+            "op": "box",
+            "body": body.iter().map(instruction_to_py).collect::<Vec<_>>(),
+        }),
+        Instruction::End { .. } => serde_json::json!({
+            "op": "end",
+        }),
+        Instruction::Output { name, value, .. } => serde_json::json!({
+            "op": "output",
+            "name": name,
+            "value": const_val_to_py(value),
+        }),
+        Instruction::DefcalGrammar { grammar, .. } => serde_json::json!({
+            "op": "defcalgrammar",
+            "grammar": grammar,
+        }),
+        Instruction::CalBlock { text, .. } => serde_json::json!({
+            "op": "calblock",
+            "text": text,
+        }),
+        Instruction::PulseDefcal { name, qubits, block, .. } => serde_json::json!({
+            "op": "pulsedecal",
+            "name": name,
+            "qubits": qubits,
+            "block": block,
         }),
     }
 }

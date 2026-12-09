@@ -130,6 +130,75 @@ impl<'a> Lexer<'a> {
                 continue;
             }
 
+            // `#pragma <text>` consumes the rest of the line as a single token.
+            // A bare `#` (or `#` not followed by `pragma`) falls through to the
+            // `other =>` arm and keeps its "unexpected character '#'" error.
+            if ch == '#' {
+                self.pos += 1; // consume '#'
+                if self.source[self.pos..].starts_with("pragma") {
+                    self.pos += "pragma".len();
+                    let payload_start = self.pos;
+                    while let Some(c) = self.peek_char() {
+                        if c == '\n' {
+                            break;
+                        }
+                        self.bump();
+                    }
+                    let mut payload = self.source[payload_start..self.pos].to_string();
+                    if payload.ends_with('\r') {
+                        payload.pop();
+                    }
+                    self.push_tok(TokenKind::Pragma(payload), start, self.pos);
+                    continue;
+                }
+                // Not a pragma: rewind to the '#' so the `other =>` arm
+                // reports it with a one-character span, as before.
+                self.pos = start;
+            }
+
+            // `@annotation ...` consumes the `@`, the dotted identifier chain,
+            // and the rest of the line as a single token (grammar's
+            // `AnnotationKeyword` + `EAT_TO_LINE_END`). A bare `@` not followed
+            // by an identifier falls through to the `'@' => TokenKind::At` arm.
+            if ch == '@' {
+                self.pos += 1; // consume '@'
+                if is_ident_start(self.peek_char().unwrap_or('\0')) {
+                    // Dotted identifier chain: `name (. name)*`
+                    loop {
+                        while let Some(c) = self.peek_char() {
+                            if is_ident_continue(c) {
+                                self.bump();
+                            } else {
+                                break;
+                            }
+                        }
+                        // Consume a '.' only if followed by an identifier start.
+                        if self.peek_char() == Some('.')
+                            && is_ident_start(self.peek_second_char().unwrap_or('\0'))
+                        {
+                            self.pos += 1;
+                            continue;
+                        }
+                        break;
+                    }
+                    let payload_start = self.pos;
+                    while let Some(c) = self.peek_char() {
+                        if c == '\n' {
+                            break;
+                        }
+                        self.bump();
+                    }
+                    let mut payload = self.source[payload_start..self.pos].to_string();
+                    if payload.ends_with('\r') {
+                        payload.pop();
+                    }
+                    self.push_tok(TokenKind::Annotation(payload), start, self.pos);
+                    continue;
+                }
+                // Bare '@' (modifier prefix): rewind so the '@' arm handles it.
+                self.pos = start;
+            }
+
             if is_ident_start(ch) {
                 self.bump();
                 while let Some(c) = self.peek_char() {

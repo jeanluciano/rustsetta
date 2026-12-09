@@ -59,6 +59,9 @@ pub enum TokenKind {
     Box,
     Break,
     Continue,
+    End,
+    Qreg,
+    Creg,
     In,
     Inv,
     Pow,
@@ -66,6 +69,12 @@ pub enum TokenKind {
     NegCtrl,
     True,
     False,
+
+    // Compiler directives
+    Pragma(String),
+    /// `@annotation` keyword with its rest-of-line payload (grammar's
+    /// `AnnotationKeyword` + `EAT_TO_LINE_END` mode).
+    Annotation(String),
 
     // Identifiers & literals
     Ident(String),
@@ -150,6 +159,9 @@ impl TokenKind {
             "box" => Some(Self::Box),
             "break" => Some(Self::Break),
             "continue" => Some(Self::Continue),
+            "end" => Some(Self::End),
+            "qreg" => Some(Self::Qreg),
+            "creg" => Some(Self::Creg),
             "in" => Some(Self::In),
             "inv" => Some(Self::Inv),
             "pow" => Some(Self::Pow),
@@ -194,6 +206,9 @@ impl TokenKind {
             Self::Box => "'box'",
             Self::Break => "'break'",
             Self::Continue => "'continue'",
+            Self::End => "'end'",
+            Self::Qreg => "'qreg'",
+            Self::Creg => "'creg'",
             Self::In => "'in'",
             Self::Inv => "'inv'",
             Self::Pow => "'pow'",
@@ -201,6 +216,8 @@ impl TokenKind {
             Self::NegCtrl => "'negctrl'",
             Self::True => "'true'",
             Self::False => "'false'",
+            Self::Pragma(_) => "'pragma'",
+            Self::Annotation(_) => "'annotation'",
             Self::Ident(_) => "identifier",
             Self::HardwareQubit(_) => "hardware qubit",
             Self::IntLit(_) => "integer literal",

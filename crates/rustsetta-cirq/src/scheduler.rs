@@ -173,6 +173,17 @@ pub fn schedule_block(
                 let m = scheduler.place(qubits, &[]);
                 push_op(&mut moments, m, instruction.clone());
             }
+            Instruction::Box { body, .. } => {
+                // Recurse for wire-frontier causality; the box container itself
+                // pushes no op (its inner ops are scheduled individually).
+                schedule_block(scheduler, body);
+            }
+            Instruction::Nop { .. }
+            | Instruction::End { .. }
+            | Instruction::Output { .. }
+            | Instruction::DefcalGrammar { .. }
+            | Instruction::CalBlock { .. }
+            | Instruction::PulseDefcal { .. } => {}
         }
     }
 

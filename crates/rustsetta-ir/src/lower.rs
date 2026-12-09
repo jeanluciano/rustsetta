@@ -25,34 +25,6 @@ pub fn atomic_stdgate_arity(name: &str) -> Option<(usize, usize)> {
     Some(arity)
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
-enum ConstVal {
-    Int(i64),
-    Float(f64),
-    Bool(bool),
-    /// Bitstring literal (e.g. `"1010"`), tracked with its declared width.
-    BitString { value: u64, width: u32 },
-}
-
-impl ConstVal {
-    fn as_f64(self) -> Option<f64> {
-        match self {
-            Self::Int(i) => Some(i as f64),
-            Self::Float(f) => Some(f),
-            Self::Bool(_) | Self::BitString { .. } => None,
-        }
-    }
-}
-
-fn const_variant_name(v: ConstVal) -> &'static str {
-    match v {
-        ConstVal::Int(_) => "integer",
-        ConstVal::Float(_) => "floating-point",
-        ConstVal::Bool(_) => "boolean",
-        ConstVal::BitString { .. } => "bitstring",
-    }
-}
-
 #[derive(Debug, Clone)]
 struct UserGateDecl {
     params: Vec<String>,
@@ -628,6 +600,45 @@ impl<'a> Lowerer<'a> {
                 span,
                 ..
             } => self.lower_for_stmt(var_name, iterable, body, *span, out),
+
+            Stmt::End { span } => {
+                self.push_instr(out, Instruction::End { span: *span }, *span)
+            }
+
+            Stmt::Nop { span, .. } => {
+                // Nop operands are parsed but unused in the IR (Phase 1): the
+                // node exists for completeness/lint visibility.
+                self.push_instr(out, Instruction::Nop { span: *span }, *span)
+            }
+
+            Stmt::Box { body, span, .. } => {
+                let mut inner = Vec::new();
+                for s in body {
+                    self.lower_stmt(s, &mut inner)?;
+                }
+                self.push_instr(out, Instruction::Box { body: inner, span: *span }, *span)
+            }
+
+            Stmt::OutputDecl { name, span, .. } => {
+                // Placeholder value; real folded values wire in Phase 2. The
+                // ioDeclarationStatement grammar has no initializer.
+                self.push_instr(
+                    out,
+                    Instruction::Output {
+                        name: name.name.clone(),
+                        value: ConstVal::Int(0),
+                        span: *span,
+                    },
+                    *span,
+                )
+            }
+
+            Stmt::Break { span } | Stmt::Continue { span } => Err(self.err(
+                "E006",
+                "break/continue outside a loop",
+                *span,
+                None,
+            )),
 
             Stmt::Unsupported { construct, span } => Err(self.err(
                 "E006",
@@ -2333,7 +2344,13 @@ fn stamp_call_span_if_included(instr: &mut Instruction, call_span: SourceSpan) {
         | Instruction::Reset { span, .. }
         | Instruction::Barrier { span, .. }
         | Instruction::Delay { span, .. }
-        | Instruction::DefcalStub { span, .. } => {
+        | Instruction::DefcalStub { span, .. }
+        | Instruction::Nop { span, .. }
+        | Instruction::End { span, .. }
+        | Instruction::Output { span, .. }
+        | Instruction::DefcalGrammar { span, .. }
+        | Instruction::CalBlock { span, .. }
+        | Instruction::PulseDefcal { span, .. } => {
             if span.file_id.0 != 0 {
                 *span = call_span;
             }
@@ -2351,6 +2368,14 @@ fn stamp_call_span_if_included(instr: &mut Instruction, call_span: SourceSpan) {
                 stamp_call_span_if_included(s, call_span);
             }
             for s in else_body {
+                stamp_call_span_if_included(s, call_span);
+            }
+        }
+        Instruction::Box { body, span, .. } => {
+            if span.file_id.0 != 0 {
+                *span = call_span;
+            }
+            for s in body {
                 stamp_call_span_if_included(s, call_span);
             }
         }

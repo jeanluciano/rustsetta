@@ -45,8 +45,8 @@ RULE_MAP: dict[str, tuple[str, str]] = {
     "quantumDeclarationStatement": ("supported", "rustsetta-syntax/src/parser.rs:parse_quantum_decl"),
     "classicalDeclarationStatement": ("supported", "rustsetta-syntax/src/parser.rs:parse_classical_decl"),
     "constDeclarationStatement": ("supported", "rustsetta-syntax/src/parser.rs:parse_classical_decl"),
-    "ioDeclarationStatement": ("deferred", "rustsetta-syntax/src/parser.rs:parse_stmt (Output -> Unsupported)"),
-    "oldStyleDeclarationStatement": ("missing", "no qreg/creg handler (OpenQASM 2.0 mode deferred)"),
+    "ioDeclarationStatement": ("ir-supported", "rustsetta-syntax/src/parser.rs:parse_stmt (Output -> OutputDecl)"),
+    "oldStyleDeclarationStatement": ("ir-supported", "rustsetta-syntax/src/parser.rs:parse_stmt (qreg/creg desugar)"),
     "aliasDeclarationStatement": ("supported", "rustsetta-syntax/src/parser.rs:parse_alias_decl"),
     "assignmentStatement": ("partially-supported", "rustsetta-syntax/src/parser.rs:parse_assign_stmt"),
     # --- gate definitions / calls ---
@@ -63,8 +63,8 @@ RULE_MAP: dict[str, tuple[str, str]] = {
     "resetStatement": ("supported", "rustsetta-syntax/src/parser.rs:parse_reset_stmt"),
     "barrierStatement": ("supported", "rustsetta-syntax/src/parser.rs:parse_barrier_stmt"),
     "delayStatement": ("supported", "rustsetta-syntax/src/parser.rs:parse_delay_stmt"),
-    "nopStatement": ("deferred", "rustsetta-syntax/src/parser.rs:parse_stmt (Nop -> Unsupported)"),
-    "boxStatement": ("deferred", "rustsetta-syntax/src/parser.rs:parse_stmt (Box -> Unsupported)"),
+    "nopStatement": ("ir-supported", "rustsetta-syntax/src/parser.rs:parse_stmt (Nop -> Nop)"),
+    "boxStatement": ("ir-supported", "rustsetta-syntax/src/parser.rs:parse_stmt (Box -> Box)"),
     # --- control flow ---
     "ifStatement": ("supported", "rustsetta-syntax/src/parser.rs:parse_if_stmt"),
     "forStatement": ("supported", "rustsetta-syntax/src/parser.rs:parse_for_stmt"),
@@ -74,7 +74,7 @@ RULE_MAP: dict[str, tuple[str, str]] = {
     "breakStatement": ("deferred", "rustsetta-syntax/src/parser.rs:parse_stmt (Break -> Unsupported)"),
     "continueStatement": ("deferred", "rustsetta-syntax/src/parser.rs:parse_stmt (Continue -> Unsupported)"),
     "returnStatement": ("deferred", "rustsetta-syntax/src/parser.rs:parse_stmt (Def -> Unsupported)"),
-    "endStatement": ("missing", "no end handler (E001)"),
+    "endStatement": ("ir-supported", "rustsetta-syntax/src/parser.rs:parse_stmt (End -> End)"),
     # --- subroutines / extern ---
     "defStatement": ("deferred", "rustsetta-syntax/src/parser.rs:parse_stmt (Def -> Unsupported)"),
     "externStatement": ("missing", "no extern handler (E001)"),
@@ -93,8 +93,8 @@ RULE_MAP: dict[str, tuple[str, str]] = {
     "defcalOperandList": ("supported", "rustsetta-syntax/src/parser.rs:parse_defcal_stub"),
     "calibrationGrammarStatement": ("missing", "no defcalgrammar handler (E001)"),
     # --- directives ---
-    "pragma": ("missing", "no pragma handler (E001 unexpected '#')"),
-    "annotation": ("missing", "no annotation handler (E001)"),
+    "pragma": ("ir-supported", "rustsetta-syntax/src/parser.rs:parse_stmt (Pragma skip)"),
+    "annotation": ("ir-supported", "rustsetta-syntax/src/parser.rs:parse_stmt (annotation skip)"),
     # --- types ---
     "scalarType": ("supported", "rustsetta-syntax/src/parser.rs:parse_type_spec"),
     "qubitType": ("supported", "rustsetta-syntax/src/parser.rs:parse_type_spec"),
@@ -132,6 +132,7 @@ def status_label(status: str) -> str:
     return {
         "supported": "supported",
         "partially-supported": "partially-supported",
+        "ir-supported": "ir-supported",
         "deferred": "deferred-with-diagnostic",
         "missing": "not-implemented",
     }[status]
@@ -159,11 +160,19 @@ def main() -> int:
     )
     lines.append("")
     lines.append(
+        "Status legend: `supported` = parses and lowers to an IR node the emitters "
+        "consume; `ir-supported` = parses and lowers to an IR node, but emitters "
+        "reject it (Phase 3 while/switch); `deferred-with-diagnostic` = keyword "
+        "recognized with an explicit E006/E001 deferral; `not-implemented` = no "
+        "handler found."
+    )
+    lines.append("")
+    lines.append(
         "| Grammar rule | rustsetta status | Anchor |"
     )
     lines.append("|---|---|---|")
 
-    counts = {"supported": 0, "partially-supported": 0, "deferred": 0, "missing": 0}
+    counts = {"supported": 0, "partially-supported": 0, "ir-supported": 0, "deferred": 0, "missing": 0}
     for rule in rules:
         status, anchor = RULE_MAP.get(rule, ("missing", "no handler found"))
         counts[status] += 1
@@ -175,6 +184,7 @@ def main() -> int:
     total = len(rules)
     lines.append(f"- **{counts['supported']}/{total}** rules supported")
     lines.append(f"- **{counts['partially-supported']}/{total}** rules partially supported")
+    lines.append(f"- **{counts['ir-supported']}/{total}** rules ir-supported")
     lines.append(f"- **{counts['deferred']}/{total}** rules deferred with an explicit diagnostic")
     lines.append(f"- **{counts['missing']}/{total}** rules not implemented")
     lines.append("")

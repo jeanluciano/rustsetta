@@ -114,6 +114,17 @@ fn validate_block(
                 validate_block(then_body, num_qubits, num_clbits, source_map, diags);
                 validate_block(else_body, num_qubits, num_clbits, source_map, diags);
             }
+            Instruction::Box { body, .. } => {
+                validate_block(body, num_qubits, num_clbits, source_map, diags);
+            }
+            // Nop/End/Output/DefcalGrammar/CalBlock/PulseDefcal carry no
+            // qubit/clbit references to bounds-check.
+            Instruction::Nop { .. }
+            | Instruction::End { .. }
+            | Instruction::Output { .. }
+            | Instruction::DefcalGrammar { .. }
+            | Instruction::CalBlock { .. }
+            | Instruction::PulseDefcal { .. } => {}
         }
     }
 }

@@ -255,6 +255,51 @@ impl ClassicalCondition {
     }
 }
 
+/// A compile-time constant value, relocated here from `lower.rs` so the IR can
+/// name it in `Instruction::Output` and downstream crates can deserialize it.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub enum ConstVal {
+    Int(i64),
+    Float(f64),
+    Bool(bool),
+    /// Bitstring literal (e.g. `"1010"`), tracked with its declared width.
+    BitString { value: u64, width: u32 },
+}
+
+impl ConstVal {
+    pub fn as_f64(self) -> Option<f64> {
+        match self {
+            Self::Int(i) => Some(i as f64),
+            Self::Float(f) => Some(f),
+            Self::Bool(_) | Self::BitString { .. } => None,
+        }
+    }
+
+    /// Phase 1 subset: maps the current `ConstVal` variants onto `ScalarVal`.
+    /// The full Phase 2 variant set (Uint/Angle/Bit/Complex/Duration/Stretch/
+    /// ClbitRead/ClbitSliceRead/Array) is not added yet; `as_scalar` covers only
+    /// the variants that exist.
+    #[inline]
+    pub fn as_scalar(&self) -> Option<crate::scalar_kernel::ScalarVal> {
+        use crate::scalar_kernel::ScalarVal;
+        match *self {
+            ConstVal::Int(v) => Some(ScalarVal::Int(v)),
+            ConstVal::Float(v) => Some(ScalarVal::Float(v)),
+            ConstVal::Bool(v) => Some(ScalarVal::Bool(v)),
+            ConstVal::BitString { value, width } => Some(ScalarVal::BitString { value, width }),
+        }
+    }
+}
+
+pub fn const_variant_name(v: ConstVal) -> &'static str {
+    match v {
+        ConstVal::Int(_) => "integer",
+        ConstVal::Float(_) => "floating-point",
+        ConstVal::Bool(_) => "boolean",
+        ConstVal::BitString { .. } => "bitstring",
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum Instruction {
     Gate {
@@ -292,6 +337,35 @@ pub enum Instruction {
     DefcalStub {
         name: String,
         qubits: Vec<QubitId>,
+        span: SourceSpan,
+    },
+    Nop {
+        span: SourceSpan,
+    },
+    Box {
+        body: Vec<Instruction>,
+        span: SourceSpan,
+    },
+    End {
+        span: SourceSpan,
+    },
+    Output {
+        name: String,
+        value: ConstVal,
+        span: SourceSpan,
+    },
+    DefcalGrammar {
+        grammar: String,
+        span: SourceSpan,
+    },
+    CalBlock {
+        text: String,
+        span: SourceSpan,
+    },
+    PulseDefcal {
+        name: String,
+        qubits: Vec<QubitId>,
+        block: String,
         span: SourceSpan,
     },
 }

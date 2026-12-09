@@ -140,6 +140,29 @@ pub enum Stmt {
         body: Vec<Stmt>,
         span: SourceSpan,
     },
+    End {
+        span: SourceSpan,
+    },
+    Nop {
+        operands: Vec<GateOperand>,
+        span: SourceSpan,
+    },
+    Box {
+        label: Option<Expr>,
+        body: Vec<Stmt>,
+        span: SourceSpan,
+    },
+    Break {
+        span: SourceSpan,
+    },
+    Continue {
+        span: SourceSpan,
+    },
+    OutputDecl {
+        ty: TypeSpec,
+        name: Ident,
+        span: SourceSpan,
+    },
     Unsupported {
         construct: String,
         span: SourceSpan,
@@ -165,6 +188,12 @@ impl Stmt {
             | Self::Delay { span, .. }
             | Self::If { span, .. }
             | Self::For { span, .. }
+            | Self::End { span, .. }
+            | Self::Nop { span, .. }
+            | Self::Box { span, .. }
+            | Self::Break { span, .. }
+            | Self::Continue { span, .. }
+            | Self::OutputDecl { span, .. }
             | Self::Unsupported { span, .. } => *span,
         }
     }
