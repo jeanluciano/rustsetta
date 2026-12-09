@@ -31,13 +31,15 @@ pub enum CirqEmitError {
     /// so emission is refused instead.
     #[error("{reason}")]
     UnsupportedModifier { reason: String },
+    /// The emitted JSON object graph failed to serialize to a string.
+    #[error("failed to serialize circuit JSON: {reason}")]
+    Serialization { reason: String },
 }
 /// Emits a [`CircuitIr`] as a Cirq native JSON string.
 pub fn emit_circuit_json(ir: &CircuitIr) -> Result<String, CirqEmitError> {
     let value = emit_circuit_value(ir)?;
-    serde_json::to_string(&value).map_err(|e| CirqEmitError::UnknownGate {
-        name: format!("<serialization error: {e}>"),
-    })
+    serde_json::to_string(&value)
+        .map_err(|e| CirqEmitError::Serialization { reason: e.to_string() })
 }
 
 /// Emits a [`CircuitIr`] as a Cirq native JSON [`Value`].
