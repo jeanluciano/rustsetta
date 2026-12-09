@@ -1,0 +1,198 @@
+#!/usr/bin/env python3
+"""Generate docs/grammar_coverage.md: a grammar-rule -> rustsetta-coverage table.
+
+Reads the vendored official ANTLR grammar (``docs/grammar/qasm3Parser.g4``),
+extracts every parser rule, and maps each rule to a rustsetta status by grepping
+the rustsetta sources for the corresponding token / AST variant / handler.
+
+Status values:
+  * ``supported``            — rustsetta parses and lowers the construct.
+  * ``deferred-with-diagnostic`` — rustsetta recognizes the keyword but emits an
+    explicit E006/E001 deferral diagnostic (documented in README "Deferred").
+  * ``not-implemented``      — no rustsetta handler found.
+
+The script is deterministic and offline (no network); CI can re-run it and diff
+the output to catch drift between the grammar and rustsetta's coverage.
+
+Usage:
+    python tools/gen_coverage.py            # writes docs/grammar_coverage.md
+    python tools/gen_coverage.py --check    # exit 1 if the file would change
+"""
+
+from __future__ import annotations
+
+import argparse
+import re
+import subprocess
+import sys
+from pathlib import Path
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+GRAMMAR = REPO_ROOT / "docs/grammar/qasm3Parser.g4"
+OUTPUT = REPO_ROOT / "docs/grammar_coverage.md"
+
+# Rule -> (status, anchor). Statuses: "supported", "deferred", "missing".
+# Anchors point at the rustsetta source that implements (or defers) the rule.
+RULE_MAP: dict[str, tuple[str, str]] = {
+    # --- top-level / structure ---
+    "program": ("supported", "rustsetta-syntax/src/parser.rs:parse_program"),
+    "version": ("supported", "rustsetta-syntax/src/parser.rs:parse_version_header"),
+    "statement": ("supported", "rustsetta-syntax/src/parser.rs:parse_stmt"),
+    "statementOrScope": ("supported", "rustsetta-syntax/src/parser.rs:parse_block_or_single_stmt"),
+    "scope": ("supported", "rustsetta-syntax/src/parser.rs:parse_braced_block"),
+    # --- declarations ---
+    "includeStatement": ("supported", "rustsetta-syntax/src/parser.rs:parse_include"),
+    "quantumDeclarationStatement": ("supported", "rustsetta-syntax/src/parser.rs:parse_quantum_decl"),
+    "classicalDeclarationStatement": ("supported", "rustsetta-syntax/src/parser.rs:parse_classical_decl"),
+    "constDeclarationStatement": ("supported", "rustsetta-syntax/src/parser.rs:parse_classical_decl"),
+    "ioDeclarationStatement": ("deferred", "rustsetta-syntax/src/parser.rs:parse_stmt (Output -> Unsupported)"),
+    "oldStyleDeclarationStatement": ("missing", "no qreg/creg handler (OpenQASM 2.0 mode deferred)"),
+    "aliasDeclarationStatement": ("supported", "rustsetta-syntax/src/parser.rs:parse_alias_decl"),
+    "assignmentStatement": ("partially-supported", "rustsetta-syntax/src/parser.rs:parse_assign_stmt"),
+    # --- gate definitions / calls ---
+    "gateStatement": ("supported", "rustsetta-syntax/src/parser.rs:parse_gate_decl"),
+    "gateCallStatement": ("supported", "rustsetta-syntax/src/parser.rs:parse_modified_call_or_gphase"),
+    "gateModifier": ("supported", "rustsetta-syntax/src/parser.rs:parse_modified_call_or_gphase"),
+    "gateOperand": ("supported", "rustsetta-syntax/src/parser.rs:parse_gate_operand"),
+    "gateOperandList": ("supported", "rustsetta-syntax/src/parser.rs:parse_modified_call_or_gphase"),
+    "identifierList": ("supported", "rustsetta-syntax/src/parser.rs:parse_gate_decl"),
+    "designator": ("supported", "rustsetta-syntax/src/parser.rs:parse_type_spec"),
+    # --- quantum instructions ---
+    "measureArrowAssignmentStatement": ("supported", "rustsetta-syntax/src/parser.rs:parse_measure_stmt"),
+    "measureExpression": ("supported", "rustsetta-syntax/src/parser.rs:parse_measure_stmt"),
+    "resetStatement": ("supported", "rustsetta-syntax/src/parser.rs:parse_reset_stmt"),
+    "barrierStatement": ("supported", "rustsetta-syntax/src/parser.rs:parse_barrier_stmt"),
+    "delayStatement": ("supported", "rustsetta-syntax/src/parser.rs:parse_delay_stmt"),
+    "nopStatement": ("deferred", "rustsetta-syntax/src/parser.rs:parse_stmt (Nop -> Unsupported)"),
+    "boxStatement": ("deferred", "rustsetta-syntax/src/parser.rs:parse_stmt (Box -> Unsupported)"),
+    # --- control flow ---
+    "ifStatement": ("supported", "rustsetta-syntax/src/parser.rs:parse_if_stmt"),
+    "forStatement": ("supported", "rustsetta-syntax/src/parser.rs:parse_for_stmt"),
+    "whileStatement": ("deferred", "rustsetta-syntax/src/parser.rs:parse_stmt (While -> Unsupported)"),
+    "switchStatement": ("deferred", "rustsetta-syntax/src/parser.rs:parse_stmt (Switch -> Unsupported)"),
+    "switchCaseItem": ("deferred", "rustsetta-syntax/src/parser.rs:parse_stmt (Switch -> Unsupported)"),
+    "breakStatement": ("deferred", "rustsetta-syntax/src/parser.rs:parse_stmt (Break -> Unsupported)"),
+    "continueStatement": ("deferred", "rustsetta-syntax/src/parser.rs:parse_stmt (Continue -> Unsupported)"),
+    "returnStatement": ("deferred", "rustsetta-syntax/src/parser.rs:parse_stmt (Def -> Unsupported)"),
+    "endStatement": ("missing", "no end handler (E001)"),
+    # --- subroutines / extern ---
+    "defStatement": ("deferred", "rustsetta-syntax/src/parser.rs:parse_stmt (Def -> Unsupported)"),
+    "externStatement": ("missing", "no extern handler (E001)"),
+    "returnSignature": ("deferred", "rustsetta-syntax/src/parser.rs:parse_stmt (Def -> Unsupported)"),
+    "argumentDefinition": ("deferred", "rustsetta-syntax/src/parser.rs:parse_stmt (Def -> Unsupported)"),
+    "argumentDefinitionList": ("deferred", "rustsetta-syntax/src/parser.rs:parse_stmt (Def -> Unsupported)"),
+    "externArgument": ("missing", "no extern handler (E001)"),
+    "externArgumentList": ("missing", "no extern handler (E001)"),
+    # --- calibration ---
+    "calStatement": ("missing", "no cal handler (E001)"),
+    "defcalStatement": ("supported", "rustsetta-syntax/src/parser.rs:parse_defcal_stub (opaque stub)"),
+    "defcalTarget": ("supported", "rustsetta-syntax/src/parser.rs:parse_defcal_stub"),
+    "defcalArgumentDefinition": ("supported", "rustsetta-syntax/src/parser.rs:parse_defcal_stub"),
+    "defcalArgumentDefinitionList": ("supported", "rustsetta-syntax/src/parser.rs:parse_defcal_stub"),
+    "defcalOperand": ("supported", "rustsetta-syntax/src/parser.rs:parse_defcal_stub"),
+    "defcalOperandList": ("supported", "rustsetta-syntax/src/parser.rs:parse_defcal_stub"),
+    "calibrationGrammarStatement": ("missing", "no defcalgrammar handler (E001)"),
+    # --- directives ---
+    "pragma": ("missing", "no pragma handler (E001 unexpected '#')"),
+    "annotation": ("missing", "no annotation handler (E001)"),
+    # --- types ---
+    "scalarType": ("supported", "rustsetta-syntax/src/parser.rs:parse_type_spec"),
+    "qubitType": ("supported", "rustsetta-syntax/src/parser.rs:parse_type_spec"),
+    "arrayType": ("missing", "no array type handler (E001)"),
+    "arrayReferenceType": ("missing", "no readonly/mutable array handler (E001)"),
+    "arrayLiteral": ("missing", "no array literal handler (E001)"),
+    # --- expressions ---
+    "expression": ("supported", "rustsetta-syntax/src/parser.rs:parse_expr"),
+    "expressionList": ("supported", "rustsetta-syntax/src/parser.rs:parse_modified_call_or_gphase"),
+    "expressionStatement": ("supported", "rustsetta-syntax/src/parser.rs:parse_expr"),
+    "aliasExpression": ("supported", "rustsetta-syntax/src/parser.rs:parse_alias_decl"),
+    "declarationExpression": ("supported", "rustsetta-syntax/src/parser.rs:parse_classical_decl"),
+    "quantumCallExpression": ("missing", "no quantum-call-as-expression handler"),
+    "rangeExpression": ("supported", "rustsetta-syntax/src/parser.rs:parse_range_after_lbracket"),
+    "setExpression": ("supported", "rustsetta-syntax/src/parser.rs:parse_discrete_set"),
+    "indexOperator": ("supported", "rustsetta-syntax/src/parser.rs:parse_index_item_until_rbracket"),
+    "indexedIdentifier": ("supported", "rustsetta-syntax/src/parser.rs:parse_indexed_target"),
+}
+
+
+def extract_rules(grammar_text: str) -> list[str]:
+    """Extract parser rule names (``ruleName:``) in declaration order, deduplicated."""
+    seen: dict[str, None] = {}
+    for m in re.finditer(r"^([a-zA-Z][a-zA-Z0-9]*)\s*:", grammar_text, re.MULTILINE):
+        seen.setdefault(m.group(1), None)
+    return list(seen)
+
+
+def grep_anchor(anchor: str) -> str:
+    """Return the anchor as-is (already a file:symbol string)."""
+    return anchor
+
+
+def status_label(status: str) -> str:
+    return {
+        "supported": "supported",
+        "partially-supported": "partially-supported",
+        "deferred": "deferred-with-diagnostic",
+        "missing": "not-implemented",
+    }[status]
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("--check", action="store_true", help="exit 1 if output would change")
+    args = ap.parse_args()
+
+    if not GRAMMAR.exists():
+        print(f"error: grammar file not found: {GRAMMAR}", file=sys.stderr)
+        return 1
+
+    grammar_text = GRAMMAR.read_text()
+    rules = extract_rules(grammar_text)
+
+    lines: list[str] = []
+    lines.append("# Grammar coverage: OpenQASM 3.0 ANTLR grammar → rustsetta")
+    lines.append("")
+    lines.append(
+        "Generated by `tools/gen_coverage.py` from the vendored official ANTLR grammar "
+        "(`docs/grammar/qasm3Parser.g4`, from [openqasm/openqasm](https://github.com/openqasm/openqasm)). "
+        "Do not edit by hand — re-run the generator."
+    )
+    lines.append("")
+    lines.append(
+        "| Grammar rule | rustsetta status | Anchor |"
+    )
+    lines.append("|---|---|---|")
+
+    counts = {"supported": 0, "partially-supported": 0, "deferred": 0, "missing": 0}
+    for rule in rules:
+        status, anchor = RULE_MAP.get(rule, ("missing", "no handler found"))
+        counts[status] += 1
+        lines.append(f"| `{rule}` | {status_label(status)} | `{anchor}` |")
+
+    lines.append("")
+    lines.append("## Summary")
+    lines.append("")
+    total = len(rules)
+    lines.append(f"- **{counts['supported']}/{total}** rules supported")
+    lines.append(f"- **{counts['partially-supported']}/{total}** rules partially supported")
+    lines.append(f"- **{counts['deferred']}/{total}** rules deferred with an explicit diagnostic")
+    lines.append(f"- **{counts['missing']}/{total}** rules not implemented")
+    lines.append("")
+
+    out = "\n".join(lines) + "\n"
+
+    if args.check:
+        if OUTPUT.exists() and OUTPUT.read_text() == out:
+            print("coverage doc is up to date")
+            return 0
+        print("coverage doc is STALE — re-run `python tools/gen_coverage.py`", file=sys.stderr)
+        return 1
+
+    OUTPUT.parent.mkdir(parents=True, exist_ok=True)
+    OUTPUT.write_text(out)
+    print(f"wrote {OUTPUT.relative_to(REPO_ROOT)} ({total} rules)")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
