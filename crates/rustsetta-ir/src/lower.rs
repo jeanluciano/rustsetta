@@ -1376,6 +1376,13 @@ impl<'a> Lowerer<'a> {
             resolved.push(self.resolve_gate_operand(op)?);
         }
 
+
+        // Fast path: every operand is a single qubit (the common case), so there is
+        // nothing to broadcast — skip the per-index allocation entirely.
+        if resolved.iter().all(|qs| qs.len() == 1) {
+            return Ok(vec![resolved.iter().map(|qs| qs[0]).collect()]);
+        }
+
         let mut broadcast_len = 1usize;
         for qs in &resolved {
             if qs.len() != 1 {
