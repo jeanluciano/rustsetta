@@ -4,6 +4,14 @@ use crate::span::{FileId, SourceSpan};
 use crate::token::{SyntaxError, Token, TokenKind};
 
 pub fn parse_tokens(file_id: FileId, tokens: Vec<Token>) -> (Program, Vec<SyntaxError>) {
+    // The parser's `peek` relies on the token stream ending with an `Eof` token.
+    // Internal callers (the lexer) always append one, but `parse_tokens` is public,
+    // so normalize the input here rather than panicking on a caller-supplied stream.
+    let mut tokens = tokens;
+    if tokens.last().map(|t| !matches!(t.kind, TokenKind::Eof)).unwrap_or(true) {
+        let span = tokens.last().map(|t| t.span).unwrap_or_default();
+        tokens.push(Token { kind: TokenKind::Eof, span });
+    }
     let mut parser = Parser::new(file_id, tokens);
     let program = parser.parse_program();
     (program, parser.errors)
