@@ -350,9 +350,24 @@ impl<'a> Lowerer<'a> {
                 body,
                 ..
             } => {
-                if let Some(arity) = atomic_stdgate_arity(&name.name) {
+                // Redefining a reserved atomic/standard gate name with a different
+                // signature would silently shadow the built-in and make later calls
+                // ill-formed, so reject it (mirrors the std-library guidance that an
+                // implementation must not let user gates clash with library gates).
+                if let Some((exp_params, exp_targets)) = atomic_stdgate_arity(&name.name) {
+                    if params.len() != exp_params || qubits.len() != exp_targets {
+                        return Err(self.err(
+                            "E004",
+                            format!(
+                                "gate '{}' redefines the standard gate '{}' with a different signature ({} param(s), {} qubit(s)); expected {} param(s), {} qubit(s)",
+                                name.name, name.name, params.len(), qubits.len(), exp_params, exp_targets
+                            ),
+                            name.span,
+                            Some("Rename the gate or match the standard library signature.".into()),
+                        ));
+                    }
                     self.declared_atomic_gates
-                        .insert(name.name.clone(), Some(arity));
+                        .insert(name.name.clone(), Some((exp_params, exp_targets)));
                 } else {
                     self.user_gates.insert(
                         name.name.clone(),
