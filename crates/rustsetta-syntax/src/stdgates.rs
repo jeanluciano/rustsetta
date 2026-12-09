@@ -24,17 +24,17 @@ gate cz c, t { ctrl @ z c, t; }
 gate cp(λ) c, t { ctrl @ p(λ) c, t; }
 gate crx(θ) c, t { ctrl @ rx(θ) c, t; }
 gate cry(θ) c, t { ctrl @ ry(θ) c, t; }
-gate crz(λ) c, t { ctrl @ rz(λ) c, t; }
+gate crz(θ) c, t { ctrl @ rz(θ) c, t; }
 gate ch c, t { ctrl @ h c, t; }
 gate cu(θ, φ, λ, γ) c, t { p(γ) c; ctrl @ U(θ, φ, λ) c, t; }
 gate swap a, b { cx a, b; cx b, a; cx a, b; }
-gate ccx a, b, c { ctrl(2) @ x a, b, c; }
-gate cswap a, b, c { ctrl @ swap a, b, c; }
+gate ccx c, t, d { ctrl @ ctrl @ x c, t, d; }
+gate cswap c, t, d { ctrl @ swap c, t, d; }
+gate u2(φ, λ) a { gphase(-(φ+λ+π/2)/2); U(π/2, φ, λ) a; }
+gate u3(θ, φ, λ) a { gphase(-(φ+λ+θ)/2); U(θ, φ, λ) a; }
 gate u1(λ) a { p(λ) a; }
 gate phase(λ) a { p(λ) a; }
 gate cphase(λ) c, t { cp(λ) c, t; }
-gate u2(φ, λ) a { gphase(-(φ+λ)/2); U(π/2, φ, λ) a; }
-gate u3(θ, φ, λ) a { gphase(-(φ+λ)/2); U(θ, φ, λ) a; }
 gate u(θ, φ, λ) a { U(θ, φ, λ) a; }
 gate id a { U(0, 0, 0) a; }
 gate iswap a, b { s a; s b; h a; cx a, b; cx b, a; h b; }

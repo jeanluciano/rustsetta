@@ -248,9 +248,14 @@ impl Parser {
             TokenKind::Inv | TokenKind::Pow | TokenKind::Ctrl | TokenKind::NegCtrl => {
                 self.parse_modified_call_or_gphase()
             }
-            TokenKind::While | TokenKind::Switch | TokenKind::Def | TokenKind::Output => {
-                self.parse_unsupported_construct()
-            }
+            TokenKind::While
+            | TokenKind::Switch
+            | TokenKind::Def
+            | TokenKind::Output
+            | TokenKind::Nop
+            | TokenKind::Box
+            | TokenKind::Break
+            | TokenKind::Continue => self.parse_unsupported_construct(),
             TokenKind::Ident(_) => {
                 if self.looks_like_assignment() {
                     self.parse_assign_stmt()
