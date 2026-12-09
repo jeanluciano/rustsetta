@@ -191,10 +191,8 @@ fn circuit_ir_to_py(ir: &CircuitIr) -> Value {
 struct PyCircuitIr {
     /// The lowered canonical IR.
     ir: CircuitIr,
-    /// Source map for the parsed program (retained for span resolution / future use).
-    _source_map: SourceMap,
-    /// Original OpenQASM 3.0 source text, used to resolve spans in neutral-atom linting.
-    source: String,
+    /// Source map for the parsed program, used to resolve spans in neutral-atom linting.
+    source_map: SourceMap,
 }
 
 #[pymethods]
@@ -271,7 +269,7 @@ impl PyCircuitIr {
             blockade_radius_um,
             max_idle_ns,
         };
-        let diags = lint_neutral_atom(&self.source, &self.ir, &cfg);
+        let diags = lint_neutral_atom(&self.source_map, &self.ir, &cfg);
         let list = PyList::empty(py);
         for d in &diags {
             list.append(diagnostic_to_py(py, d)?)?;
@@ -343,8 +341,7 @@ fn compile(source: &str, allow_undeclared_gates: bool) -> PyResult<Py<PyCircuitI
     Python::attach(|py| {
         Ok(PyCircuitIr {
             ir,
-            _source_map: parsed.source_map,
-            source: source.to_string(),
+            source_map: parsed.source_map,
         }
         .into_pyobject(py)?
         .into())

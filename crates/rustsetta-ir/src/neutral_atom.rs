@@ -66,16 +66,17 @@ pub struct NeutralAtomConfig {
 ///
 /// # Arguments
 ///
-/// * `source` — original OpenQASM 3.0 source text, used to resolve instruction spans
-///   into `(line, col)` locations for the returned [`Diagnostic`]s.
+/// * `source_map` — the [`SourceMap`] the IR was compiled with, used to resolve
+///   instruction spans into `(line, col)` locations for the returned [`Diagnostic`]s.
+///   Passing the compilation's own map (rather than rebuilding one from source text)
+///   keeps locations correct when the program used `include` files.
 /// * `ir` — lowered circuit IR (from `rustsetta_ir::compile_qasm3` or similar).
 /// * `cfg` — hardware configuration (atom positions, blockade radius, idle budget).
 pub fn lint_neutral_atom(
-    source: &str,
+    source_map: &SourceMap,
     ir: &CircuitIr,
     cfg: &NeutralAtomConfig,
 ) -> Vec<Diagnostic> {
-    let source_map = SourceMap::new_with_root("<input>", source);
     let mut diags = Vec::new();
     let mut seen_keys: HashSet<(&'static str, SourceSpan)> = HashSet::new();
     let mut idle_ns: HashMap<QubitId, f64> = HashMap::new();
@@ -214,7 +215,8 @@ mod tests {
             blockade_radius_um: 10.0,
             max_idle_ns: 50000.0,
         };
-        let diags = lint_neutral_atom(src, &ir, &cfg);
+        let parsed = rustsetta_syntax::parse_qasm3_source(src);
+        let diags = lint_neutral_atom(&parsed.source_map, &ir, &cfg);
         assert_eq!(diags.len(), 1, "expected 1 NA001, got {:?}", diags);
         assert_eq!(diags[0].code, "NA001");
     }
@@ -233,7 +235,8 @@ mod tests {
             blockade_radius_um: 10.0,
             max_idle_ns: 50000.0,
         };
-        let diags = lint_neutral_atom(src, &ir, &cfg);
+        let parsed = rustsetta_syntax::parse_qasm3_source(src);
+        let diags = lint_neutral_atom(&parsed.source_map, &ir, &cfg);
         assert!(diags.is_empty(), "expected no warnings, got {:?}", diags);
     }
 
@@ -251,7 +254,8 @@ mod tests {
             blockade_radius_um: 10.0,
             max_idle_ns: 50000.0,
         };
-        let diags = lint_neutral_atom(src, &ir, &cfg);
+        let parsed = rustsetta_syntax::parse_qasm3_source(src);
+        let diags = lint_neutral_atom(&parsed.source_map, &ir, &cfg);
         assert_eq!(diags.len(), 1, "expected 1 NA002, got {:?}", diags);
         assert_eq!(diags[0].code, "NA002");
     }
@@ -271,7 +275,8 @@ mod tests {
             blockade_radius_um: 10.0,
             max_idle_ns: 50000.0,
         };
-        let diags = lint_neutral_atom(src, &ir, &cfg);
+        let parsed = rustsetta_syntax::parse_qasm3_source(src);
+        let diags = lint_neutral_atom(&parsed.source_map, &ir, &cfg);
         assert_eq!(diags.len(), 1, "expected 1 NA002, got {:?}", diags);
         assert_eq!(diags[0].code, "NA002");
         assert!(diags[0].message.contains("symbolic"));
@@ -291,7 +296,8 @@ mod tests {
             blockade_radius_um: 10.0,
             max_idle_ns: 50000.0,
         };
-        let diags = lint_neutral_atom(src, &ir, &cfg);
+        let parsed = rustsetta_syntax::parse_qasm3_source(src);
+        let diags = lint_neutral_atom(&parsed.source_map, &ir, &cfg);
         assert!(diags.is_empty(), "dt delay should not be linted, got {:?}", diags);
     }
 }
