@@ -137,7 +137,7 @@ fn emit_instruction_into(
             qubits,
             modifiers,
             ..
-        } => emit_gate_into(name, params, qubits, modifiers, ir, out)?,
+        } => emit_gate_into(name, params, qubits, modifiers, out)?,
         Instruction::Measure {
             qubit, clbit, ..
         } => {
@@ -175,7 +175,6 @@ fn emit_gate_into(
     params: &[ParamExpr],
     qubits: &[QubitId],
     modifiers: &GateModifiers,
-    ir: &CircuitIr,
     out: &mut Vec<Value>,
 ) -> Result<(), CirqEmitError> {
     let mapped = map_atomic_gate(name, params, modifiers)
@@ -215,7 +214,6 @@ fn emit_gate_into(
         controlled_operation(mapped.gate, controls, &mapped.controls, &target_qubits)
     };
     out.push(op);
-    let _ = ir;
     Ok(())
 }
 
