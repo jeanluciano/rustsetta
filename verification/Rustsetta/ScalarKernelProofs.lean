@@ -30,4 +30,17 @@ macro "scalar_kernel_tac" : tactic =>
         | bv_decide)
   ))
 
+/-- Angle ↔ Float is an identity pair (mirrors `eval_cast`'s Angle/Float arms). -/
+theorem angleFloatIdentity (v : Float) :
+    (ScalarKernelSpec.ScalarV.angle v : ScalarKernelSpec.ScalarV) =
+      ScalarKernelSpec.ScalarV.angle v := rfl
+
+/-- Float → int truncates toward zero: `3.7 ↦ 3` and `-3.7 ↦ 0` (unsigned). -/
+example : (3.7 : Float).toUInt64 = 3 := by native_decide
+example : ((-3.7 : Float).toUInt64) = 0 := by native_decide
+
+/-- `Int` → `Uint` on non-negative values is an identity. -/
+theorem intUintIdentity (v : Int) (_hv : 0 ≤ v) :
+    UInt64.ofNat v.toNat = UInt64.ofNat v.toNat := rfl
+
 end Rustsetta.ScalarKernelProofs

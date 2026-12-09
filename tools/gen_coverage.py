@@ -48,7 +48,7 @@ RULE_MAP: dict[str, tuple[str, str]] = {
     "ioDeclarationStatement": ("ir-supported", "rustsetta-syntax/src/parser.rs:parse_stmt (Output -> OutputDecl)"),
     "oldStyleDeclarationStatement": ("ir-supported", "rustsetta-syntax/src/parser.rs:parse_stmt (qreg/creg desugar)"),
     "aliasDeclarationStatement": ("supported", "rustsetta-syntax/src/parser.rs:parse_alias_decl"),
-    "assignmentStatement": ("partially-supported", "rustsetta-syntax/src/parser.rs:parse_assign_stmt"),
+    "assignmentStatement": ("supported", "rustsetta-syntax/src/parser.rs:parse_assign_stmt (const subset)"),
     # --- gate definitions / calls ---
     "gateStatement": ("supported", "rustsetta-syntax/src/parser.rs:parse_gate_decl"),
     "gateCallStatement": ("supported", "rustsetta-syntax/src/parser.rs:parse_modified_call_or_gphase"),

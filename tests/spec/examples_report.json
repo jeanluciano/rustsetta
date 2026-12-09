@@ -29,7 +29,7 @@
   },
   "inverseqft1.qasm": {
     "reference_parses": true,
-    "rustsetta": "deferred"
+    "rustsetta": "compiles"
   },
   "inverseqft2.qasm": {
     "reference_parses": true,

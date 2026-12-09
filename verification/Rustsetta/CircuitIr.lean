@@ -26,6 +26,14 @@ inductive ConstVal where
   | float (v : Float)
   | bool (v : Bool)
   | bitstring (value : UInt64) (width : UInt32)
+  | uint (v : UInt64)
+  | angle (v : Float)
+  | bit (v : Bool)
+  | duration (p : ParamExpr)
+  | stretch (p : ParamExpr)
+  | complex (re im : Float)
+  | clbitRead (c : UInt32)
+  | clbitSliceRead (clbits : List UInt32)
   deriving Repr, BEq
 
 /-- Mirror of `rustsetta_ir::Instruction`. -/

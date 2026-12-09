@@ -366,7 +366,7 @@ def _emit_if_else(qc, instr: Dict[str, Any], params: Dict[str, Any], Parameter) 
     if cond["kind"] == "bit_eq":
         clbit = _resolve_clbit(qc, cond["clbit"])
         expr = (clbit, 1 if cond["expected"] else 0)
-    else:
+    elif cond["kind"] == "reg_eq":
         # Register equality: look up the named ClassicalRegister and compare to expected.
         reg_name = cond["reg_name"]
         reg = next((r for r in qc.cregs if r.name == reg_name), None)
@@ -375,6 +375,12 @@ def _emit_if_else(qc, instr: Dict[str, Any], params: Dict[str, Any], Parameter) 
                 f"if/else references unknown classical register '{reg_name}' (condition {cond})"
             )
         expr = (reg, cond["expected"])
+    else:
+        raise QasmError(
+            f"unsupported if/else condition kind '{cond['kind']}' "
+            "(only bit_eq and reg_eq are supported by the Qiskit builder; "
+            "not/and/or/int_cmp land in Phase 8)"
+        )
 
     try:
         op = IfElseOp(expr, then_qc, else_qc)

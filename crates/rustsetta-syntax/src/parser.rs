@@ -261,7 +261,8 @@ impl Parser {
             | TokenKind::Float
             | TokenKind::Angle
             | TokenKind::Bool
-            | TokenKind::DurationKw => self.parse_classical_decl(false),
+            | TokenKind::DurationKw
+            | TokenKind::Complex => self.parse_classical_decl(false),
             TokenKind::Input => self.parse_input_decl(),
             TokenKind::Let => self.parse_alias_decl(),
             TokenKind::Gate => self.parse_gate_decl(),
@@ -387,6 +388,7 @@ impl Parser {
             TokenKind::Angle => ScalarType::Angle,
             TokenKind::Bool => ScalarType::Bool,
             TokenKind::DurationKw => ScalarType::Duration,
+            TokenKind::Complex => ScalarType::Complex,
             _ => {
                 self.errors.push(SyntaxError {
                     message: format!("expected type specifier, found {}", tok.kind.description()),
@@ -1281,6 +1283,21 @@ impl Parser {
                 } else {
                     Ok(Expr::Ident(ident))
                 }
+            }
+            TokenKind::Int | TokenKind::Uint | TokenKind::Float | TokenKind::Angle
+            | TokenKind::Bool | TokenKind::Bit | TokenKind::DurationKw | TokenKind::Complex => {
+                let ty = self.parse_type_spec()?; // consumes the optional [designator]
+                self.expect(&TokenKind::LParen)?;
+                let operand = self.parse_expr()?;
+                let rparen = self.expect(&TokenKind::RParen)?;
+                let span = ty.span.merge(rparen.span);
+                let designator = ty.designator.clone().map(Box::new);
+                Ok(Expr::Cast {
+                    ty: Box::new(ty),
+                    designator,
+                    operand: Box::new(operand),
+                    span,
+                })
             }
             _ => {
                 self.errors.push(SyntaxError {

@@ -11,7 +11,8 @@ pub mod validate;
 pub use diag::{Diagnostic, LintReport, Severity};
 pub use ir::{
     CircuitIr, ClassicalCondition, ClbitId, CompileLimits, ConstVal, ControlPolarity, Duration,
-    GateModifiers, InputParamDecl, Instruction, ParamExpr, QubitId, RegisterDecl, TimeUnit,
+    GateModifiers, InputParamDecl, Instruction, IntCmpOp, ParamExpr, QubitId, RegisterDecl,
+    TimeUnit,
 };
 pub use scalar_kernel::{
     ScalarBinOp, ScalarCastTarget, ScalarError, ScalarUnaryOp, ScalarVal,
@@ -254,5 +255,123 @@ if (c[0] == 1) {
         let errs = compile_qasm3("OPENQASM 3.0;\nqubit[-1] q;\n").unwrap_err();
         assert_eq!(errs[0].code, "E003");
         assert!(errs[0].message.contains("non-negative"));
+    }
+
+    #[test]
+    fn folds_int_cast_of_bitstring() {
+        // `int x = int(c);` folds the bitstring constant; a following
+        // `if (x == 10)` folds statically (no IfElse emitted).
+        let src = r#"
+            OPENQASM 3.0;
+            include "stdgates.inc";
+            qubit[1] q;
+            bit[4] c = "1010";
+            int x = int(c);
+            if (x == 10) { x q[0]; }
+        "#;
+        let ir = compile_qasm3(src).expect("int cast of bitstring should compile");
+        assert!(!ir
+            .instructions
+            .iter()
+            .any(|i| matches!(i, Instruction::IfElse { .. })));
+        assert!(ir
+            .instructions
+            .iter()
+            .any(|i| matches!(i, Instruction::Gate { name, .. } if name == "x")));
+    }
+
+    #[test]
+    fn lowers_intcmp_register_condition() {
+        let src = r#"
+            OPENQASM 3.0;
+            include "stdgates.inc";
+            qubit[2] q;
+            bit[2] c;
+            c = measure q;
+            if (int[2](c) == 1) { x q[0]; }
+        "#;
+        let ir = compile_qasm3(src).expect("int[2](c) == 1 should compile");
+        let conds: Vec<_> = ir
+            .instructions
+            .iter()
+            .filter_map(|i| match i {
+                Instruction::IfElse { condition, .. } => Some(condition),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(conds.len(), 1, "expected exactly one IfElse");
+        assert!(matches!(conds[0], ClassicalCondition::RegEq { .. }));
+    }
+
+    #[test]
+    fn lowers_intcmp_lt_as_int_cmp() {
+        let src = r#"
+            OPENQASM 3.0;
+            include "stdgates.inc";
+            qubit[2] q;
+            bit[2] c;
+            c = measure q;
+            if (c < 3) { x q[0]; }
+        "#;
+        let ir = compile_qasm3(src).expect("c < 3 should compile to IntCmp");
+        let conds: Vec<_> = ir
+            .instructions
+            .iter()
+            .filter_map(|i| match i {
+                Instruction::IfElse { condition, .. } => Some(condition),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(conds.len(), 1, "expected exactly one IfElse");
+        match &conds[0] {
+            ClassicalCondition::IntCmp { op, .. } => {
+                assert_eq!(*op, IntCmpOp::Lt);
+            }
+            other => panic!("expected IntCmp, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn lowers_and_condition() {
+        let src = r#"
+            OPENQASM 3.0;
+            include "stdgates.inc";
+            qubit[2] q;
+            bit[2] c;
+            c = measure q;
+            if (c[0] && c[1]) { x q[0]; }
+        "#;
+        let ir = compile_qasm3(src).expect("c[0] && c[1] should compile to And");
+        let conds: Vec<_> = ir
+            .instructions
+            .iter()
+            .filter_map(|i| match i {
+                Instruction::IfElse { condition, .. } => Some(condition),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(conds.len(), 1, "expected exactly one IfElse");
+        assert!(matches!(conds[0], ClassicalCondition::And(..)));
+    }
+
+    #[test]
+    fn folds_bit_target_const_assign() {
+        let src = r#"
+            OPENQASM 3.0;
+            include "stdgates.inc";
+            qubit[1] q;
+            bit[2] c;
+            c[0] = 1;
+            if (c[0]) { x q[0]; }
+        "#;
+        let ir = compile_qasm3(src).expect("bit-target const assign should fold");
+        assert!(ir
+            .instructions
+            .iter()
+            .any(|i| matches!(i, Instruction::Gate { name, .. } if name == "x")));
+        assert!(!ir
+            .instructions
+            .iter()
+            .any(|i| matches!(i, Instruction::IfElse { .. })));
     }
 }

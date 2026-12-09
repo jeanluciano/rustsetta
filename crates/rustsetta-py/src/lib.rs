@@ -99,11 +99,59 @@ fn param_expr_to_py(expr: &ParamExpr) -> Value {
 /// Tagged by `"kind"`: `int`/`float`/`bool` carry `value`; `bitstring` carries
 /// `value` and `width`.
 fn const_val_to_py(value: &rustsetta_ir::ConstVal) -> Value {
-    match *value {
+    match value {
         rustsetta_ir::ConstVal::Int(v) => serde_json::json!({"kind": "int", "value": v}),
         rustsetta_ir::ConstVal::Float(v) => serde_json::json!({"kind": "float", "value": v}),
         rustsetta_ir::ConstVal::Bool(v) => serde_json::json!({"kind": "bool", "value": v}),
         rustsetta_ir::ConstVal::BitString { value, width } => serde_json::json!({"kind": "bitstring", "value": value, "width": width}),
+        rustsetta_ir::ConstVal::Uint(v) => serde_json::json!({"kind": "uint", "value": v}),
+        rustsetta_ir::ConstVal::Angle(v) => serde_json::json!({"kind": "angle", "value": v}),
+        rustsetta_ir::ConstVal::Bit(v) => serde_json::json!({"kind": "bit", "value": v}),
+        rustsetta_ir::ConstVal::Duration(p) => serde_json::json!({"kind": "duration", "value": param_expr_to_py(p)}),
+        rustsetta_ir::ConstVal::Stretch(p) => serde_json::json!({"kind": "stretch", "value": param_expr_to_py(p)}),
+        rustsetta_ir::ConstVal::Complex(re, im) => serde_json::json!({"kind": "complex", "re": re, "im": im}),
+        rustsetta_ir::ConstVal::ClbitRead(id) => serde_json::json!({"kind": "clbit_read", "clbit": id}),
+        rustsetta_ir::ConstVal::ClbitSliceRead { clbits } => serde_json::json!({"kind": "clbit_slice_read", "clbits": clbits}),
+    }
+}
+
+fn int_cmp_op_str(op: rustsetta_ir::IntCmpOp) -> &'static str {
+    match op {
+        rustsetta_ir::IntCmpOp::Eq => "eq",
+        rustsetta_ir::IntCmpOp::Ne => "ne",
+        rustsetta_ir::IntCmpOp::Lt => "lt",
+        rustsetta_ir::IntCmpOp::Le => "le",
+        rustsetta_ir::IntCmpOp::Gt => "gt",
+        rustsetta_ir::IntCmpOp::Ge => "ge",
+    }
+}
+
+/// Builds a Python dict from a [`rustsetta_ir::ClassicalCondition`].
+fn condition_to_py(cond: &rustsetta_ir::ClassicalCondition) -> Value {
+    match cond {
+        rustsetta_ir::ClassicalCondition::BitEq { clbit, expected } => {
+            serde_json::json!({"kind": "bit_eq", "clbit": clbit, "expected": expected})
+        }
+        rustsetta_ir::ClassicalCondition::RegEq { reg_name, clbits, expected } => {
+            serde_json::json!({"kind": "reg_eq", "reg_name": reg_name, "clbits": clbits, "expected": expected})
+        }
+        rustsetta_ir::ClassicalCondition::Not(c) => {
+            serde_json::json!({"kind": "not", "cond": condition_to_py(c)})
+        }
+        rustsetta_ir::ClassicalCondition::And(a, b) => serde_json::json!({
+            "kind": "and",
+            "conds": [condition_to_py(a), condition_to_py(b)],
+        }),
+        rustsetta_ir::ClassicalCondition::Or(a, b) => serde_json::json!({
+            "kind": "or",
+            "conds": [condition_to_py(a), condition_to_py(b)],
+        }),
+        rustsetta_ir::ClassicalCondition::IntCmp { lhs, op, rhs } => serde_json::json!({
+            "kind": "int_cmp",
+            "op": int_cmp_op_str(*op),
+            "lhs": const_val_to_py(lhs),
+            "rhs": const_val_to_py(rhs),
+        }),
     }
 }
 
@@ -149,10 +197,7 @@ fn instruction_to_py(instr: &Instruction) -> Value {
         }),
         Instruction::IfElse { condition, then_body, else_body, .. } => serde_json::json!({
             "op": "if_else",
-            "condition": match condition {
-                rustsetta_ir::ClassicalCondition::BitEq { clbit, expected } => serde_json::json!({"kind": "bit_eq", "clbit": clbit, "expected": expected}),
-                rustsetta_ir::ClassicalCondition::RegEq { reg_name, clbits, expected } => serde_json::json!({"kind": "reg_eq", "reg_name": reg_name, "clbits": clbits, "expected": expected}),
-            },
+            "condition": condition_to_py(condition),
             "then_body": then_body.iter().map(instruction_to_py).collect::<Vec<_>>(),
             "else_body": else_body.iter().map(instruction_to_py).collect::<Vec<_>>(),
         }),

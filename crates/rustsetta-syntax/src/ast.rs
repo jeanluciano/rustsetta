@@ -31,6 +31,7 @@ pub enum ScalarType {
     Angle,
     Bool,
     Duration,
+    Complex,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -345,6 +346,12 @@ pub enum Expr {
         args: Vec<Expr>,
         span: SourceSpan,
     },
+    Cast {
+        ty: Box<TypeSpec>,
+        designator: Option<Box<Expr>>,
+        operand: Box<Expr>,
+        span: SourceSpan,
+    },
 }
 
 impl Expr {
@@ -358,6 +365,7 @@ impl Expr {
             | Self::Index { span, .. }
             | Self::Unary { span, .. }
             | Self::Binary { span, .. }
+            | Self::Cast { span, .. }
             | Self::Call { span, .. } => *span,
             Self::Ident(id) => id.span,
         }

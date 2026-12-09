@@ -136,4 +136,52 @@ mod tests {
             panic!("expected GateCall");
         }
     }
+
+    #[test]
+    fn parses_complex_decl_and_cast_expressions() {
+        let src = r#"
+            OPENQASM 3.0;
+            int x = int(3);
+            float y = float(1);
+            bool b = bool(0);
+            angle a = angle(0.5);
+            bit[4] c = "1010";
+            int z = int[4](c);
+            complex w;
+        "#;
+        let parsed = parse_qasm3_source(src);
+        assert!(parsed.errors.is_empty(), "unexpected errors: {:?}", parsed.errors);
+        // x = int(3): a Cast whose type is Int
+        let has_int_cast = parsed.program.stmts.iter().any(|s| matches!(
+            s,
+            ast::Stmt::ClassicalDecl { init: Some(ast::ClassicalInit::Expr(ast::Expr::Cast { ty, .. })), .. }
+                if ty.scalar == ast::ScalarType::Int
+        ));
+        assert!(has_int_cast, "expected int(3) cast");
+        // z = int[4](c): a Cast with a designator
+        let has_wide_int_cast = parsed.program.stmts.iter().any(|s| matches!(
+            s,
+            ast::Stmt::ClassicalDecl {
+                init: Some(ast::ClassicalInit::Expr(ast::Expr::Cast { designator: Some(_), .. })),
+                ..
+            }
+        ));
+        assert!(has_wide_int_cast, "expected int[4](c) cast with designator");
+        // complex w; parses as a ClassicalDecl with ScalarType::Complex
+        assert!(parsed.program.stmts.iter().any(|s| matches!(
+            s,
+            ast::Stmt::ClassicalDecl { ty, .. } if ty.scalar == ast::ScalarType::Complex
+        )));
+        // float/angle casts
+        assert!(parsed.program.stmts.iter().any(|s| matches!(
+            s,
+            ast::Stmt::ClassicalDecl { init: Some(ast::ClassicalInit::Expr(ast::Expr::Cast { ty, .. })), .. }
+                if ty.scalar == ast::ScalarType::Float
+        )));
+        assert!(parsed.program.stmts.iter().any(|s| matches!(
+            s,
+            ast::Stmt::ClassicalDecl { init: Some(ast::ClassicalInit::Expr(ast::Expr::Cast { ty, .. })), .. }
+                if ty.scalar == ast::ScalarType::Angle
+        )));
+    }
 }

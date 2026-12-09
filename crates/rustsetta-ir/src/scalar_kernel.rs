@@ -246,6 +246,96 @@ pub const fn eval_int_binop(op: ScalarBinOp, a: i64, b: i64) -> Result<ScalarVal
     }
 }
 
+/// Casts `val` to `target`, returning `ScalarError::InvalidCast` for shapes
+/// the OpenQASM 3 scalar matrix does not define (e.g. complex → float).
+///
+/// NOT a `const fn`: float → int/uint rejection of NaN/inf uses
+/// `is_nan()`/`is_infinite()`, which are non-const. The kernel types stay
+/// `Copy`/zero-alloc (Profile v1), which is what anneal checks.
+pub fn eval_cast(val: ScalarVal, target: ScalarCastTarget) -> Result<ScalarVal, ScalarError> {
+    match (val, target) {
+        // Int sources
+        (ScalarVal::Int(v), ScalarCastTarget::Float) => Ok(ScalarVal::Float(v as f64)),
+        (ScalarVal::Int(v), ScalarCastTarget::Uint) => {
+            if v < 0 {
+                Err(ScalarError::IntegerOverflow)
+            } else {
+                Ok(ScalarVal::Uint(v as u64))
+            }
+        }
+        (ScalarVal::Int(v), ScalarCastTarget::Bool) | (ScalarVal::Int(v), ScalarCastTarget::Bit) => {
+            Ok(match target {
+                ScalarCastTarget::Bool => ScalarVal::Bool(v != 0),
+                _ => ScalarVal::Bit(v != 0),
+            })
+        }
+        (ScalarVal::Int(v), ScalarCastTarget::Complex) => Ok(ScalarVal::Complex(v as f64, 0.0)),
+        // Uint sources
+        (ScalarVal::Uint(v), ScalarCastTarget::Float) => Ok(ScalarVal::Float(v as f64)),
+        (ScalarVal::Uint(v), ScalarCastTarget::Int) => match i64::try_from(v) {
+            Ok(i) => Ok(ScalarVal::Int(i)),
+            Err(_) => Err(ScalarError::IntegerOverflow),
+        },
+        (ScalarVal::Uint(v), ScalarCastTarget::Bool) | (ScalarVal::Uint(v), ScalarCastTarget::Bit) => {
+            Ok(match target {
+                ScalarCastTarget::Bool => ScalarVal::Bool(v != 0),
+                _ => ScalarVal::Bit(v != 0),
+            })
+        }
+        (ScalarVal::Uint(v), ScalarCastTarget::Complex) => Ok(ScalarVal::Complex(v as f64, 0.0)),
+        // Float sources
+        (ScalarVal::Float(x), ScalarCastTarget::Int) => {
+            if x.is_nan() || x.is_infinite() {
+                return Err(ScalarError::NonFiniteFloat);
+            }
+            if x < i64::MIN as f64 || x >= (i64::MAX as f64) + 1.0 {
+                return Err(ScalarError::IntegerOverflow);
+            }
+            Ok(ScalarVal::Int(x as i64))
+        }
+        (ScalarVal::Float(x), ScalarCastTarget::Uint) => {
+            if x.is_nan() || x.is_infinite() {
+                return Err(ScalarError::NonFiniteFloat);
+            }
+            if x < 0.0 || x >= (u64::MAX as f64) + 1.0 {
+                return Err(ScalarError::IntegerOverflow);
+            }
+            Ok(ScalarVal::Uint(x as u64))
+        }
+        (ScalarVal::Float(x), ScalarCastTarget::Angle) => Ok(ScalarVal::Angle(x)),
+        (ScalarVal::Float(x), ScalarCastTarget::Bool) | (ScalarVal::Float(x), ScalarCastTarget::Bit) => {
+            Ok(match target {
+                ScalarCastTarget::Bool => ScalarVal::Bool(x != 0.0),
+                _ => ScalarVal::Bit(x != 0.0),
+            })
+        }
+        (ScalarVal::Float(x), ScalarCastTarget::Complex) => Ok(ScalarVal::Complex(x, 0.0)),
+        // Angle sources
+        (ScalarVal::Angle(v), ScalarCastTarget::Float) => Ok(ScalarVal::Float(v)),
+        (ScalarVal::Angle(v), ScalarCastTarget::Complex) => Ok(ScalarVal::Complex(v, 0.0)),
+        // Bool sources
+        (ScalarVal::Bool(b), ScalarCastTarget::Bit) => Ok(ScalarVal::Bit(b)),
+        (ScalarVal::Bool(b), ScalarCastTarget::Int) => Ok(ScalarVal::Int(b as i64)),
+        (ScalarVal::Bool(b), ScalarCastTarget::Uint) => Ok(ScalarVal::Uint(b as u64)),
+        // Bit sources
+        (ScalarVal::Bit(b), ScalarCastTarget::Bool) => Ok(ScalarVal::Bool(b)),
+        (ScalarVal::Bit(b), ScalarCastTarget::Int) => Ok(ScalarVal::Int(b as i64)),
+        (ScalarVal::Bit(b), ScalarCastTarget::Uint) => Ok(ScalarVal::Uint(b as u64)),
+        // BitString sources
+        (ScalarVal::BitString { value, .. }, ScalarCastTarget::Int) => Ok(ScalarVal::Int(value as i64)),
+        (ScalarVal::BitString { value, .. }, ScalarCastTarget::Uint) => Ok(ScalarVal::Uint(value)),
+        (ScalarVal::BitString { value, .. }, ScalarCastTarget::Bool) | (ScalarVal::BitString { value, .. }, ScalarCastTarget::Bit) => {
+            Ok(match target {
+                ScalarCastTarget::Bool => ScalarVal::Bool(value != 0),
+                _ => ScalarVal::Bit(value != 0),
+            })
+        }
+        // Complex sources
+        (ScalarVal::Complex(re, im), ScalarCastTarget::Complex) => Ok(ScalarVal::Complex(re, im)),
+        _ => Err(ScalarError::InvalidCast),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -375,5 +465,123 @@ mod tests {
         assert!(!can_canonicalize_reg_eq(0, 3, 4, true, 0b10000));
         // len == 0
         assert!(!can_canonicalize_reg_eq(0, 0, 0, true, 0));
+    }
+
+    #[test]
+    fn int_to_float() {
+        assert_eq!(
+            eval_cast(ScalarVal::Int(3), ScalarCastTarget::Float).unwrap(),
+            ScalarVal::Float(3.0)
+        );
+    }
+
+    #[test]
+    fn float_to_int_trunc() {
+        assert_eq!(
+            eval_cast(ScalarVal::Float(3.7), ScalarCastTarget::Int).unwrap(),
+            ScalarVal::Int(3)
+        );
+        assert_eq!(
+            eval_cast(ScalarVal::Float(-3.7), ScalarCastTarget::Int).unwrap(),
+            ScalarVal::Int(-3)
+        );
+    }
+
+    #[test]
+    fn float_to_int_nan() {
+        assert!(matches!(
+            eval_cast(ScalarVal::Float(f64::NAN), ScalarCastTarget::Int),
+            Err(ScalarError::NonFiniteFloat)
+        ));
+        assert!(matches!(
+            eval_cast(ScalarVal::Float(f64::INFINITY), ScalarCastTarget::Int),
+            Err(ScalarError::NonFiniteFloat)
+        ));
+    }
+
+    #[test]
+    fn int_to_uint_negative() {
+        assert!(matches!(
+            eval_cast(ScalarVal::Int(-1), ScalarCastTarget::Uint),
+            Err(ScalarError::IntegerOverflow)
+        ));
+        assert_eq!(
+            eval_cast(ScalarVal::Int(5), ScalarCastTarget::Uint).unwrap(),
+            ScalarVal::Uint(5)
+        );
+    }
+
+    #[test]
+    fn uint_to_int_overflow() {
+        assert!(matches!(
+            eval_cast(ScalarVal::Uint(u64::MAX), ScalarCastTarget::Int),
+            Err(ScalarError::IntegerOverflow)
+        ));
+    }
+
+    #[test]
+    fn bool_to_bit() {
+        assert_eq!(
+            eval_cast(ScalarVal::Bool(true), ScalarCastTarget::Bit).unwrap(),
+            ScalarVal::Bit(true)
+        );
+        assert_eq!(
+            eval_cast(ScalarVal::Bit(true), ScalarCastTarget::Bool).unwrap(),
+            ScalarVal::Bool(true)
+        );
+    }
+
+    #[test]
+    fn int_to_bool() {
+        assert_eq!(
+            eval_cast(ScalarVal::Int(0), ScalarCastTarget::Bool).unwrap(),
+            ScalarVal::Bool(false)
+        );
+        assert_eq!(
+            eval_cast(ScalarVal::Int(5), ScalarCastTarget::Bool).unwrap(),
+            ScalarVal::Bool(true)
+        );
+    }
+
+    #[test]
+    fn angle_float_identity() {
+        assert_eq!(
+            eval_cast(ScalarVal::Angle(0.5), ScalarCastTarget::Float).unwrap(),
+            ScalarVal::Float(0.5)
+        );
+        assert_eq!(
+            eval_cast(ScalarVal::Float(0.5), ScalarCastTarget::Angle).unwrap(),
+            ScalarVal::Angle(0.5)
+        );
+    }
+
+    #[test]
+    fn bitstring_to_int() {
+        assert_eq!(
+            eval_cast(ScalarVal::BitString { value: 10, width: 4 }, ScalarCastTarget::Int)
+                .unwrap(),
+            ScalarVal::Int(10)
+        );
+        assert_eq!(
+            eval_cast(ScalarVal::BitString { value: 10, width: 4 }, ScalarCastTarget::Uint)
+                .unwrap(),
+            ScalarVal::Uint(10)
+        );
+    }
+
+    #[test]
+    fn float_to_complex() {
+        assert_eq!(
+            eval_cast(ScalarVal::Float(1.0), ScalarCastTarget::Complex).unwrap(),
+            ScalarVal::Complex(1.0, 0.0)
+        );
+    }
+
+    #[test]
+    fn complex_to_float_invalid() {
+        assert!(matches!(
+            eval_cast(ScalarVal::Complex(1.0, 2.0), ScalarCastTarget::Float),
+            Err(ScalarError::InvalidCast)
+        ));
     }
 }

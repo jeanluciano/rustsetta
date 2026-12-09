@@ -40,7 +40,7 @@ Status legend: `supported` = parses and lowers to an IR node the emitters consum
 | `defStatement` | deferred-with-diagnostic | `rustsetta-syntax/src/parser.rs:parse_stmt (Def -> Unsupported)` |
 | `externStatement` | not-implemented | `no extern handler (E001)` |
 | `gateStatement` | supported | `rustsetta-syntax/src/parser.rs:parse_gate_decl` |
-| `assignmentStatement` | partially-supported | `rustsetta-syntax/src/parser.rs:parse_assign_stmt` |
+| `assignmentStatement` | supported | `rustsetta-syntax/src/parser.rs:parse_assign_stmt (const subset)` |
 | `expressionStatement` | supported | `rustsetta-syntax/src/parser.rs:parse_expr` |
 | `calStatement` | not-implemented | `no cal handler (E001)` |
 | `defcalStatement` | supported | `rustsetta-syntax/src/parser.rs:parse_defcal_stub (opaque stub)` |
@@ -77,8 +77,8 @@ Status legend: `supported` = parses and lowers to an IR node the emitters consum
 
 ## Summary
 
-- **41/68** rules supported
-- **1/68** rules partially supported
+- **42/68** rules supported
+- **0/68** rules partially supported
 - **7/68** rules ir-supported
 - **10/68** rules deferred with an explicit diagnostic
 - **9/68** rules not implemented

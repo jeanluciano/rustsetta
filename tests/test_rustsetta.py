@@ -454,3 +454,45 @@ def test_circuit_ir_wrapper_methods():
         max_idle_ns=50000.0,
     )
     assert isinstance(diags, list)
+
+
+# ---------------------------------------------------------------------------
+# Phase 2: classical runtime conditions (And/Or/Not/IntCmp)
+# ---------------------------------------------------------------------------
+
+
+def test_cirq_and_condition_conjunction():
+    import cirq
+
+    circ = rustsetta.build_cirq_circuit(
+        'OPENQASM 3.0;\ninclude "stdgates.inc";\nqubit[2] q;\nbit[2] c;\nc = measure q;\nif (c[0] && c[1]) { x q[0]; }\n'
+    )
+    ops = [op for moment in circ for op in moment.operations]
+    controlled = [op for op in ops if isinstance(op, cirq.ClassicallyControlledOperation)]
+    assert len(controlled) == 1
+    assert len(controlled[0].classical_controls) == 2
+
+
+def test_cirq_rejects_or_condition():
+    with pytest.raises(rustsetta.QasmError, match="or"):
+        rustsetta.to_cirq_json(
+            'OPENQASM 3.0;\ninclude "stdgates.inc";\nqubit[2] q;\nbit[2] c;\nc = measure q;\nif (c[0] || c[1]) { x q[0]; }\n'
+        )
+
+
+def test_cirq_rejects_intcmp_condition():
+    with pytest.raises(rustsetta.QasmError, match="int_cmp"):
+        rustsetta.to_cirq_json(
+            'OPENQASM 3.0;\ninclude "stdgates.inc";\nqubit[2] q;\nbit[2] c;\nc = measure q;\nif (c < 3) { x q[0]; }\n'
+        )
+
+
+def test_qiskit_rejects_new_condition_kinds():
+    with pytest.raises(rustsetta.QasmError):
+        rustsetta.build_qiskit_circuit(
+            'OPENQASM 3.0;\ninclude "stdgates.inc";\nqubit[2] q;\nbit[2] c;\nc = measure q;\nif (c[0] && c[1]) { x q[0]; }\n'
+        )
+    with pytest.raises(rustsetta.QasmError):
+        rustsetta.build_qiskit_circuit(
+            'OPENQASM 3.0;\ninclude "stdgates.inc";\nqubit[2] q;\nbit[2] c;\nc = measure q;\nif (c < 3) { x q[0]; }\n'
+        )

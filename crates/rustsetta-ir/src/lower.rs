@@ -1,6 +1,7 @@
 use crate::diag::Diagnostic;
 use crate::ir::*;
 use crate::validate::validate_circuit;
+use crate::scalar_kernel::{eval_cast, ScalarCastTarget, ScalarError, ScalarVal};
 use rustsetta_syntax::ast::{
     self, AssignRhs, BinaryOp, ClassicalInit, Expr, ForIterable, GateOperand, Ident, IndexItem,
     IndexedTarget, ModifierKind, ModifierNode, RangeExpr, ScalarType, Stmt, TypeSpec, UnaryOp,
@@ -462,21 +463,85 @@ impl<'a> Lowerer<'a> {
                     self.emit_measurements(&qs, Some(&cs), *span, out)
                 }
                 AssignRhs::Expr(expr) => {
-                    if !target.indices.is_empty() || self.clbit_env.contains_key(&target.name.name) {
-                        return Err(self.err(
-                            "E006",
-                            "runtime classical bit mutation is deferred beyond v0.1",
-                            *span,
-                            Some("Use compile-time 'const' variables or 'c = measure q;'.".into()),
-                        ));
+                    if self.clbit_env.contains_key(&target.name.name) {
+                        // Bit-target assignment (const subset): fold the value
+                        // into `clbit_const_env` over the selected wires.
+                        let wires = self.resolve_clbit_target(target)?;
+                        let val = self.eval_runtime_value(expr)?;
+                        match val {
+                            ConstVal::ClbitRead(_) | ConstVal::ClbitSliceRead { .. } => {
+                                Err(self.err(
+                                    "E006",
+                                    "runtime classical assignment requires a measurement source",
+                                    *span,
+                                    Some("Use 'c = measure q;' to copy measurement results.".into()),
+                                ))
+                            }
+                            ConstVal::BitString { value, width } => {
+                                if width != wires.len() as u32 {
+                                    return Err(self.err(
+                                        "E004",
+                                        format!(
+                                            "bitstring width {width} does not match target width {}",
+                                            wires.len()
+                                        ),
+                                        *span,
+                                        None,
+                                    ));
+                                }
+                                for (i, w) in wires.iter().enumerate() {
+                                    let bit = ((value >> i) & 1) != 0;
+                                    self.clbit_const_env.insert(*w, bit);
+                                }
+                                Ok(())
+                            }
+                            ConstVal::Bool(b) | ConstVal::Bit(b) if wires.len() == 1 => {
+                                self.clbit_const_env.insert(wires[0], b);
+                                Ok(())
+                            }
+                            ConstVal::Int(i) => {
+                                let bits = i as u64;
+                                for (idx, w) in wires.iter().enumerate() {
+                                    let bit = ((bits >> idx) & 1) != 0;
+                                    self.clbit_const_env.insert(*w, bit);
+                                }
+                                Ok(())
+                            }
+                            ConstVal::Uint(u) => {
+                                for (idx, w) in wires.iter().enumerate() {
+                                    let bit = ((u >> idx) & 1) != 0;
+                                    self.clbit_const_env.insert(*w, bit);
+                                }
+                                Ok(())
+                            }
+                            other => Err(self.err(
+                                "E004",
+                                format!(
+                                    "cannot assign a {} value to a classical bit register",
+                                    const_variant_name(&other)
+                                ),
+                                *span,
+                                None,
+                            )),
+                        }
+                    } else {
+                        if !target.indices.is_empty() {
+                            return Err(self.err(
+                                "E006",
+                                "indexed assignment targets require a classical bit register",
+                                *span,
+                                Some("Use compile-time 'const' variables or 'c = measure q;'.".into()),
+                            ));
+                        }
+                        let val = self.eval_const_val(expr)?;
+                        let f = val.as_f64();
+                        self.const_env.insert(target.name.name.clone(), val);
+                        if let Some(f) = f {
+                            self.param_env
+                                .insert(target.name.name.clone(), ParamExpr::Const(f));
+                        }
+                        Ok(())
                     }
-                    let val = self.eval_const_val(expr)?;
-                    self.const_env.insert(target.name.name.clone(), val);
-                    if let Some(f) = val.as_f64() {
-                        self.param_env
-                            .insert(target.name.name.clone(), ParamExpr::Const(f));
-                    }
-                    Ok(())
                 }
             },
 
@@ -620,13 +685,19 @@ impl<'a> Lowerer<'a> {
             }
 
             Stmt::OutputDecl { name, span, .. } => {
-                // Placeholder value; real folded values wire in Phase 2. The
+                // Fill from any const/folded value bound to the output name at
+                // declaration time; unbound names keep the placeholder. The
                 // ioDeclarationStatement grammar has no initializer.
+                let value = self
+                    .const_env
+                    .get(&name.name)
+                    .cloned()
+                    .unwrap_or(ConstVal::Int(0));
                 self.push_instr(
                     out,
                     Instruction::Output {
                         name: name.name.clone(),
-                        value: ConstVal::Int(0),
+                        value,
                         span: *span,
                     },
                     *span,
@@ -729,12 +800,15 @@ impl<'a> Lowerer<'a> {
                         ConstVal::Bool(b) if len == 1 => {
                             self.clbit_const_env.insert(wires[0], b);
                         }
+                        ConstVal::Bit(b) if len == 1 => {
+                            self.clbit_const_env.insert(wires[0], b);
+                        }
                         other => {
                             return Err(self.err(
                                 "E004",
                                 format!(
                                     "cannot initialize a bit register with a {} value",
-                                    const_variant_name(other)
+                                    const_variant_name(&other)
                                 ),
                                 span,
                                 None,
@@ -749,8 +823,9 @@ impl<'a> Lowerer<'a> {
                     match init_val {
                         ClassicalInit::Expr(expr) => {
                             let val = self.eval_const_val(expr)?;
+                            let f = val.as_f64();
                             self.const_env.insert(name.name.clone(), val);
-                            if let Some(f) = val.as_f64() {
+                            if let Some(f) = f {
                                 self.param_env
                                     .insert(name.name.clone(), ParamExpr::Const(f));
                             }
@@ -858,12 +933,13 @@ impl<'a> Lowerer<'a> {
         out: &mut Vec<Instruction>,
     ) -> Result<(), Diagnostic> {
         let values = self.eval_for_iterable(iterable, span)?;
-        let prev_const = self.const_env.get(&var_name.name).copied();
+        let prev_const = self.const_env.get(&var_name.name).cloned();
         let prev_param = self.param_env.get(&var_name.name).cloned();
 
         for val in values {
+            let f = val.as_f64();
             self.const_env.insert(var_name.name.clone(), val);
-            if let Some(f) = val.as_f64() {
+            if let Some(f) = f {
                 self.param_env
                     .insert(var_name.name.clone(), ParamExpr::Const(f));
             }
@@ -1676,6 +1752,12 @@ impl<'a> Lowerer<'a> {
                         clbit: clbits[0],
                         expected: expected == 0,
                     }),
+                    // New condition kinds (And/Or/Not/IntCmp) wrap in `Not`;
+                    // legacy multi-bit RegEq keeps the Phase 1 E006 deferral.
+                    inner @ (ClassicalCondition::Not(_)
+                    | ClassicalCondition::And(..)
+                    | ClassicalCondition::Or(..)
+                    | ClassicalCondition::IntCmp { .. }) => Ok(ClassicalCondition::Not(Box::new(inner))),
                     _ => Err(self.err(
                         "E006",
                         "negated multi-bit register condition requires explicit equality 'c == val'",
@@ -1683,6 +1765,47 @@ impl<'a> Lowerer<'a> {
                         None,
                     )),
                 }
+            }
+
+            // `if (c[0] && c[1])` / `if (c[0] || c[1])`
+            Expr::Binary {
+                op: op @ (BinaryOp::LogAnd | BinaryOp::LogOr),
+                lhs,
+                rhs,
+                ..
+            } => {
+                let a = self.resolve_classical_condition(lhs)?;
+                let b = self.resolve_classical_condition(rhs)?;
+                Ok(if *op == BinaryOp::LogAnd {
+                    ClassicalCondition::And(Box::new(a), Box::new(b))
+                } else {
+                    ClassicalCondition::Or(Box::new(a), Box::new(b))
+                })
+            }
+
+            // `if (c < 3)` / `if (c >= 2)` — runtime comparison over values.
+            Expr::Binary {
+                op: op @ (BinaryOp::Lt | BinaryOp::Le | BinaryOp::Gt | BinaryOp::Ge),
+                lhs,
+                rhs,
+                span,
+            } => {
+                if !self.looks_like_clbit_expr(lhs) && !self.looks_like_clbit_expr(rhs) {
+                    return Err(self.err(
+                        "E004",
+                        "expected classical bit or register in 'if' condition",
+                        *span,
+                        None,
+                    ));
+                }
+                let lhs_val = self.eval_runtime_value(lhs)?;
+                let rhs_val = self.eval_runtime_value(rhs)?;
+                let cmp = ClassicalCondition::IntCmp {
+                    lhs: Box::new(lhs_val),
+                    op: Self::map_cmp_op(*op),
+                    rhs: Box::new(rhs_val),
+                };
+                Ok(self.canonicalize_intcmp(cmp.clone()).unwrap_or(cmp))
             }
 
             // `if (c[0] == 1)`, `if (c[0] != 0)`, `if (c == 3)`
@@ -1706,7 +1829,8 @@ impl<'a> Lowerer<'a> {
                 };
 
                 let (reg_name, clbits) = self.extract_clbits_from_expr(clbit_side)?;
-                let rhs_int = match self.eval_const_val(val_side)? {
+                let rhs_const = self.eval_const_val(val_side)?;
+                let rhs_int = match rhs_const {
                     ConstVal::Int(i) => i,
                     ConstVal::Bool(b) => i64::from(b),
                     ConstVal::BitString { .. } => {
@@ -1721,6 +1845,40 @@ impl<'a> Lowerer<'a> {
                         return Err(self.err(
                             "E004",
                             "cannot compare classical bit register against a floating-point number",
+                            val_side.span(),
+                            None,
+                        ))
+                    }
+                    ConstVal::Uint(u) => match i64::try_from(u) {
+                        Ok(i) => i,
+                        Err(_) => {
+                            return Err(self.err(
+                                "E004",
+                                "unsigned integer comparison value overflows i64",
+                                val_side.span(),
+                                None,
+                            ))
+                        }
+                    },
+                    ConstVal::Bit(b) => i64::from(b),
+                    ConstVal::Angle(_)
+                    | ConstVal::Complex(..)
+                    | ConstVal::Duration(_)
+                    | ConstVal::Stretch(_) => {
+                        return Err(self.err(
+                            "E004",
+                            format!(
+                                "cannot compare classical bit register against a {} value",
+                                const_variant_name(&rhs_const)
+                            ),
+                            val_side.span(),
+                            None,
+                        ))
+                    }
+                    ConstVal::ClbitRead(_) | ConstVal::ClbitSliceRead { .. } => {
+                        return Err(self.err(
+                            "E006",
+                            "comparing two runtime classical values requires the Phase 3 runtime evaluator",
                             val_side.span(),
                             None,
                         ))
@@ -1772,6 +1930,20 @@ impl<'a> Lowerer<'a> {
 
             // Bare `if (c[0])` or `if (single_bit_c)`
             _ => {
+                // A cast in the bare-condition position over a non-classical
+                // register (e.g. `if (bool(a_in[i]))` with `a_in` a uint) stays
+                // deferred rather than erroring — mirrors the pre-Phase-2 E006
+                // deferral for constructs the runtime evaluator cannot yet fold.
+                if matches!(cond, Expr::Cast { .. })
+                    && !self.looks_like_clbit_expr(cond)
+                {
+                    return Err(self.err(
+                        "E006",
+                        "cast over a non-classical register in an 'if' condition requires the Phase 3 runtime evaluator",
+                        cond.span(),
+                        None,
+                    ));
+                }
                 let (reg_name, clbits) = self.extract_clbits_from_expr(cond)?;
                 if clbits.len() == 1 {
                     Ok(ClassicalCondition::BitEq {
@@ -1797,8 +1969,75 @@ impl<'a> Lowerer<'a> {
         match expr {
             Expr::Ident(id) => self.clbit_env.contains_key(&id.name),
             Expr::Index { target, .. } => self.looks_like_clbit_expr(target),
+            Expr::Cast { operand, .. } => self.looks_like_clbit_expr(operand),
             _ => false,
         }
+    }
+
+    /// Maps a relational binary operator onto its [`IntCmpOp`].
+    fn map_cmp_op(op: BinaryOp) -> IntCmpOp {
+        match op {
+            BinaryOp::Lt => IntCmpOp::Lt,
+            BinaryOp::Le => IntCmpOp::Le,
+            BinaryOp::Gt => IntCmpOp::Gt,
+            BinaryOp::Ge => IntCmpOp::Ge,
+            _ => unreachable!("map_cmp_op is only called for Lt/Le/Gt/Ge"),
+        }
+    }
+
+    /// Canonicalizes `ClbitRead/ClbitSliceRead` comparisons against constants into
+    /// the existing `BitEq`/`RegEq` condition shapes so downstream emitters keep
+    /// their well-tested paths. Returns `None` for shapes that stay `IntCmp`.
+    fn canonicalize_intcmp(&self, cmp: ClassicalCondition) -> Option<ClassicalCondition> {
+        let ClassicalCondition::IntCmp { lhs, op, rhs } = &cmp else {
+            return None;
+        };
+        // Only Eq/Ne comparisons canonicalize into BitEq/RegEq; relational
+        // operators (Lt/Le/Gt/Ge) stay IntCmp by contract.
+        if !matches!(op, IntCmpOp::Eq | IntCmpOp::Ne) {
+            return None;
+        }
+        let flip = |b: bool| match op {
+            IntCmpOp::Eq => b,
+            IntCmpOp::Ne => !b,
+            _ => b,
+        };
+        match (lhs.as_ref(), rhs.as_ref()) {
+            (ConstVal::ClbitRead(c), ConstVal::Int(n)) if (0..=1).contains(n) => {
+                Some(ClassicalCondition::BitEq {
+                    clbit: *c,
+                    expected: flip(*n == 1),
+                })
+            }
+            (ConstVal::ClbitRead(c), ConstVal::Uint(n)) if *n <= 1 => {
+                Some(ClassicalCondition::BitEq {
+                    clbit: *c,
+                    expected: flip(*n == 1),
+                })
+            }
+            (ConstVal::ClbitRead(c), ConstVal::Bool(b)) => Some(ClassicalCondition::BitEq {
+                clbit: *c,
+                expected: flip(*b),
+            }),
+            (ConstVal::ClbitSliceRead { clbits }, ConstVal::Int(n)) if *n >= 0 => {
+                let reg_name = self.reg_name_for_clbit(clbits[0])?;
+                Some(ClassicalCondition::RegEq {
+                    reg_name,
+                    clbits: clbits.clone(),
+                    expected: *n as u64,
+                })
+            }
+            _ => None,
+        }
+    }
+
+    /// Finds the classical register containing `clbit` (mirrors `clbit_key` in the
+    /// Cirq emitter's register lookup).
+    fn reg_name_for_clbit(&self, clbit: ClbitId) -> Option<String> {
+        self.cregs
+            .iter()
+            .find(|reg| clbit >= reg.start && clbit < reg.start + reg.len)
+            .map(|reg| reg.name.clone())
     }
 
     fn extract_clbits_from_expr(&self, expr: &Expr) -> Result<(String, Vec<ClbitId>), Diagnostic> {
@@ -1823,6 +2062,7 @@ impl<'a> Lowerer<'a> {
                 let sub = self.select_elements(&base, index, *span, "classical bit")?;
                 Ok((name, sub))
             }
+            Expr::Cast { operand, .. } => self.extract_clbits_from_expr(operand),
             _ => Err(self.err(
                 "E006",
                 "unsupported classical condition expression",
@@ -1837,7 +2077,8 @@ impl<'a> Lowerer<'a> {
     // -------------------------------------------------------------------------
 
     fn eval_const_i64(&self, expr: &Expr, purpose: &str) -> Result<i64, Diagnostic> {
-        match self.eval_const_val(expr)? {
+        let evaluated = self.eval_const_val(expr)?;
+        match evaluated {
             ConstVal::Int(i) => Ok(i),
             ConstVal::Float(f) => Err(self.err(
                 "E003",
@@ -1857,24 +2098,127 @@ impl<'a> Lowerer<'a> {
                 expr.span(),
                 None,
             )),
+            ConstVal::Uint(u) => i64::try_from(u).map_err(|_| {
+                self.err(
+                    "E003",
+                    format!("{purpose} unsigned integer {u} overflows i64"),
+                    expr.span(),
+                    None,
+                )
+            }),
+            ConstVal::Angle(_)
+            | ConstVal::Bit(_)
+            | ConstVal::Complex(..)
+            | ConstVal::Duration(_)
+            | ConstVal::Stretch(_) => Err(self.err(
+                "E003",
+                format!(
+                    "{purpose} must be an integer constant, found {}",
+                    const_variant_name(&evaluated)
+                ),
+                expr.span(),
+                None,
+            )),
+            ConstVal::ClbitRead(_) | ConstVal::ClbitSliceRead { .. } => Err(self.err(
+                "E006",
+                "a runtime classical value cannot be used where a compile-time constant is required",
+                expr.span(),
+                None,
+            )),
         }
     }
 
+    /// Strict compile-time evaluator (no runtime classical values).
     fn eval_const_val(&self, expr: &Expr) -> Result<ConstVal, Diagnostic> {
+        self.eval_val(expr, false)
+    }
+
+    /// Runtime evaluator: may yield `ClbitRead`/`ClbitSliceRead` for measured
+    /// bits whose constant fold is unavailable.
+    fn eval_runtime_value(&self, expr: &Expr) -> Result<ConstVal, Diagnostic> {
+        self.eval_val(expr, true)
+    }
+
+    fn cast_target_for(scalar: ScalarType) -> Option<ScalarCastTarget> {
+        match scalar {
+            ScalarType::Int => Some(ScalarCastTarget::Int),
+            ScalarType::Uint => Some(ScalarCastTarget::Uint),
+            ScalarType::Float => Some(ScalarCastTarget::Float),
+            ScalarType::Angle => Some(ScalarCastTarget::Angle),
+            ScalarType::Bool => Some(ScalarCastTarget::Bool),
+            ScalarType::Bit => Some(ScalarCastTarget::Bit),
+            ScalarType::Complex => Some(ScalarCastTarget::Complex),
+            ScalarType::Duration | ScalarType::Qubit => None,
+        }
+    }
+
+    fn scalar_to_const(sv: ScalarVal) -> ConstVal {
+        match sv {
+            ScalarVal::Int(v) => ConstVal::Int(v),
+            ScalarVal::Uint(v) => ConstVal::Uint(v),
+            ScalarVal::Float(v) => ConstVal::Float(v),
+            ScalarVal::Angle(v) => ConstVal::Angle(v),
+            ScalarVal::Bool(v) => ConstVal::Bool(v),
+            ScalarVal::Bit(v) => ConstVal::Bit(v),
+            ScalarVal::BitString { value, width } => ConstVal::BitString { value, width },
+            ScalarVal::Complex(re, im) => ConstVal::Complex(re, im),
+        }
+    }
+
+    fn scalar_err_to_diag(&self, e: ScalarError, span: SourceSpan) -> Diagnostic {
+        let msg = match e {
+            ScalarError::WidthExceeds64 => "width exceeds 64-bit limit",
+            ScalarError::WidthMismatch => "bitstring width mismatch",
+            ScalarError::IndexOutOfBounds => "index out of bounds",
+            ScalarError::DivideByZero | ScalarError::IntegerOverflow | ScalarError::ShiftOutOfRange => {
+                "integer operation out of range in scalar cast"
+            }
+            ScalarError::InvalidCast | ScalarError::TypeMismatch | ScalarError::NonFiniteFloat => {
+                "invalid scalar cast"
+            }
+        };
+        self.err("E004", msg, span, None)
+    }
+
+    fn eval_val(&self, expr: &Expr, allow_runtime: bool) -> Result<ConstVal, Diagnostic> {
         match expr {
             Expr::IntLit { value, .. } => Ok(ConstVal::Int(*value)),
             Expr::FloatLit { value, .. } => Ok(ConstVal::Float(*value)),
             Expr::BoolLit { value, .. } => Ok(ConstVal::Bool(*value)),
             Expr::Ident(id) => {
-                if let Some(&val) = self.const_env.get(&id.name) {
-                    return Ok(val);
+                if let Some(val) = self.const_env.get(&id.name) {
+                    return Ok(val.clone());
                 }
-                // A single-bit register initialized to a constant folds in `if (c)`.
+                // Fold a constant-initialized register: single bit → Bool;
+                // multi-bit → little-endian BitString. Otherwise, under
+                // `allow_runtime`, yield a runtime read (ClbitRead/ClbitSliceRead).
                 if let Some(wires) = self.clbit_env.get(&id.name) {
-                    if wires.len() == 1 {
-                        if let Some(&b) = self.clbit_const_env.get(&wires[0]) {
-                            return Ok(ConstVal::Bool(b));
+                    let all_const = wires.iter().all(|w| self.clbit_const_env.contains_key(w));
+                    if all_const && !wires.is_empty() {
+                        if wires.len() == 1 {
+                            if let Some(&b) = self.clbit_const_env.get(&wires[0]) {
+                                return Ok(ConstVal::Bool(b));
+                            }
+                        } else {
+                            let mut value = 0u64;
+                            for (i, w) in wires.iter().enumerate() {
+                                if let Some(&b) = self.clbit_const_env.get(w) {
+                                    if b {
+                                        value |= 1u64 << i;
+                                    }
+                                }
+                            }
+                            return Ok(ConstVal::BitString {
+                                value,
+                                width: wires.len() as u32,
+                            });
                         }
+                    }
+                    if allow_runtime {
+                        if wires.len() == 1 {
+                            return Ok(ConstVal::ClbitRead(wires[0]));
+                        }
+                        return Ok(ConstVal::ClbitSliceRead { clbits: wires.clone() });
                     }
                 }
                 match id.name.as_str() {
@@ -1898,7 +2242,7 @@ impl<'a> Lowerer<'a> {
                 }
             }
             Expr::Unary { op, operand, span } => {
-                let v = self.eval_const_val(operand)?;
+                let v = self.eval_val(operand, allow_runtime)?;
                 match (op, v) {
                     (UnaryOp::Pos, x) => Ok(x),
                     (UnaryOp::Neg, ConstVal::Int(i)) => Ok(ConstVal::Int(-i)),
@@ -1914,8 +2258,8 @@ impl<'a> Lowerer<'a> {
                 }
             }
             Expr::Binary { op, lhs, rhs, span } => {
-                let l = self.eval_const_val(lhs)?;
-                let r = self.eval_const_val(rhs)?;
+                let l = self.eval_val(lhs, allow_runtime)?;
+                let r = self.eval_val(rhs, allow_runtime)?;
                 match (l, r) {
                     (ConstVal::Int(a), ConstVal::Int(b)) => match op {
                         BinaryOp::Add => a.checked_add(b).map(ConstVal::Int).ok_or_else(|| {
@@ -2076,12 +2420,17 @@ impl<'a> Lowerer<'a> {
                     }
                     return match self.clbit_const_env.get(&wires[idx as usize]) {
                         Some(&b) => Ok(ConstVal::Bool(b)),
-                        None => Err(self.err(
-                            "E006",
-                            "classical bit is not a compile-time constant",
-                            *span,
-                            None,
-                        )),
+                        None => {
+                            if allow_runtime {
+                                return Ok(ConstVal::ClbitRead(wires[idx as usize]));
+                            }
+                            Err(self.err(
+                                "E006",
+                                "classical bit is not a compile-time constant",
+                                *span,
+                                None,
+                            ))
+                        }
                     };
                 }
                 Err(self.err(
@@ -2090,6 +2439,40 @@ impl<'a> Lowerer<'a> {
                     *span,
                     None,
                 ))
+            }
+            Expr::Cast {
+                ty,
+                operand,
+                span,
+                ..
+            } => {
+                let val = self.eval_val(operand, allow_runtime)?;
+                if allow_runtime
+                    && matches!(val, ConstVal::ClbitRead(_) | ConstVal::ClbitSliceRead { .. })
+                {
+                    // Pass runtime reads through untouched so `int[4](c) == 1`
+                    // reaches `resolve_classical_condition` for canonicalization.
+                    return Ok(val);
+                }
+                let scalar = val.as_scalar().ok_or_else(|| {
+                    self.err(
+                        "E006",
+                        "cannot cast a runtime/classical value to a scalar",
+                        operand.span(),
+                        None,
+                    )
+                })?;
+                let target = Self::cast_target_for(ty.scalar).ok_or_else(|| {
+                    self.err(
+                        "E006",
+                        format!("unsupported cast target {:?}", ty.scalar),
+                        *span,
+                        None,
+                    )
+                })?;
+                let result =
+                    eval_cast(scalar, target).map_err(|e| self.scalar_err_to_diag(e, *span))?;
+                Ok(Self::scalar_to_const(result))
             }
             other => Err(self.err(
                 "E006",
@@ -2171,6 +2554,42 @@ impl<'a> Lowerer<'a> {
             Expr::Call { callee, args, span } => {
                 let val = self.eval_math_intrinsic(&callee.name, args, *span)?;
                 ParamExpr::Const(val)
+            }
+            Expr::Cast {
+                ty,
+                operand,
+                span,
+                ..
+            } => {
+                let val = self.eval_const_val(operand)?;
+                let scalar = val.as_scalar().ok_or_else(|| {
+                    self.err(
+                        "E006",
+                        "cannot cast a runtime/classical value to a scalar",
+                        operand.span(),
+                        None,
+                    )
+                })?;
+                let target = Self::cast_target_for(ty.scalar).ok_or_else(|| {
+                    self.err(
+                        "E006",
+                        format!("unsupported cast target {:?}", ty.scalar),
+                        *span,
+                        None,
+                    )
+                })?;
+                let result =
+                    eval_cast(scalar, target).map_err(|e| self.scalar_err_to_diag(e, *span))?;
+                let folded = Self::scalar_to_const(result);
+                return match folded.as_f64() {
+                    Some(f) => Ok(ParamExpr::Const(f)),
+                    None => Err(self.err(
+                        "E004",
+                        format!("cast result {} cannot be used as a gate parameter", const_variant_name(&folded)),
+                        *span,
+                        None,
+                    )),
+                };
             }
             other => {
                 return Err(self.err(

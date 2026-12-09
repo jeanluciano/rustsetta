@@ -233,7 +233,17 @@ pub struct Duration {
     pub unit: TimeUnit,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub enum IntCmpOp {
+    Eq,
+    Ne,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum ClassicalCondition {
     BitEq {
         clbit: ClbitId,
@@ -244,6 +254,14 @@ pub enum ClassicalCondition {
         clbits: Vec<ClbitId>,
         expected: u64,
     },
+    Not(Box<ClassicalCondition>),
+    And(Box<ClassicalCondition>, Box<ClassicalCondition>),
+    Or(Box<ClassicalCondition>, Box<ClassicalCondition>),
+    IntCmp {
+        lhs: Box<ConstVal>,
+        op: IntCmpOp,
+        rhs: Box<ConstVal>,
+    },
 }
 
 impl ClassicalCondition {
@@ -251,52 +269,99 @@ impl ClassicalCondition {
         match self {
             Self::BitEq { clbit, .. } => vec![*clbit],
             Self::RegEq { clbits, .. } => clbits.clone(),
+            Self::Not(c) => c.referenced_clbits(),
+            Self::And(a, b) | Self::Or(a, b) => {
+                [a.referenced_clbits(), b.referenced_clbits()].concat()
+            }
+            Self::IntCmp { lhs, rhs, .. } => [lhs.clbits(), rhs.clbits()].concat(),
         }
     }
 }
 
 /// A compile-time constant value, relocated here from `lower.rs` so the IR can
 /// name it in `Instruction::Output` and downstream crates can deserialize it.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum ConstVal {
     Int(i64),
     Float(f64),
     Bool(bool),
     /// Bitstring literal (e.g. `"1010"`), tracked with its declared width.
     BitString { value: u64, width: u32 },
+    Uint(u64),
+    Angle(f64),
+    Bit(bool),
+    Duration(ParamExpr),
+    Stretch(ParamExpr),
+    Complex(f64, f64),
+    /// Read of a single measured classical bit (runtime value; folds only via
+    /// `clbit_const_env`).
+    ClbitRead(ClbitId),
+    /// Read of a multi-bit classical register (runtime value).
+    ClbitSliceRead { clbits: Vec<ClbitId> },
 }
 
 impl ConstVal {
-    pub fn as_f64(self) -> Option<f64> {
+    pub fn as_f64(&self) -> Option<f64> {
         match self {
-            Self::Int(i) => Some(i as f64),
-            Self::Float(f) => Some(f),
-            Self::Bool(_) | Self::BitString { .. } => None,
+            Self::Int(i) => Some(*i as f64),
+            Self::Uint(u) => Some(*u as f64),
+            Self::Float(f) => Some(*f),
+            Self::Angle(a) => Some(*a),
+            Self::Bool(_)
+            | Self::BitString { .. }
+            | Self::Bit(_)
+            | Self::Duration(_)
+            | Self::Stretch(_)
+            | Self::Complex(..)
+            | Self::ClbitRead(_)
+            | Self::ClbitSliceRead { .. } => None,
         }
     }
 
-    /// Phase 1 subset: maps the current `ConstVal` variants onto `ScalarVal`.
-    /// The full Phase 2 variant set (Uint/Angle/Bit/Complex/Duration/Stretch/
-    /// ClbitRead/ClbitSliceRead/Array) is not added yet; `as_scalar` covers only
-    /// the variants that exist.
+    /// Maps the scalar-capable `ConstVal` variants onto `ScalarVal`.
+    /// `Duration`/`Stretch`/`ClbitRead`/`ClbitSliceRead` have no scalar
+    /// representation (they stay `None` so `scalar_kernel.rs` stays Copy/zero-alloc).
     #[inline]
     pub fn as_scalar(&self) -> Option<crate::scalar_kernel::ScalarVal> {
         use crate::scalar_kernel::ScalarVal;
-        match *self {
-            ConstVal::Int(v) => Some(ScalarVal::Int(v)),
-            ConstVal::Float(v) => Some(ScalarVal::Float(v)),
-            ConstVal::Bool(v) => Some(ScalarVal::Bool(v)),
-            ConstVal::BitString { value, width } => Some(ScalarVal::BitString { value, width }),
+        match self {
+            ConstVal::Int(v) => Some(ScalarVal::Int(*v)),
+            ConstVal::Float(v) => Some(ScalarVal::Float(*v)),
+            ConstVal::Bool(v) => Some(ScalarVal::Bool(*v)),
+            ConstVal::BitString { value, width } => {
+                Some(ScalarVal::BitString { value: *value, width: *width })
+            }
+            ConstVal::Uint(v) => Some(ScalarVal::Uint(*v)),
+            ConstVal::Angle(v) => Some(ScalarVal::Angle(*v)),
+            ConstVal::Bit(v) => Some(ScalarVal::Bit(*v)),
+            ConstVal::Complex(re, im) => Some(ScalarVal::Complex(*re, *im)),
+            ConstVal::Duration(_) | ConstVal::Stretch(_) | ConstVal::ClbitRead(_) | ConstVal::ClbitSliceRead { .. } => None,
+        }
+    }
+
+    /// Classical bits referenced by a runtime value read (`ClbitRead`/`ClbitSliceRead`).
+    pub fn clbits(&self) -> Vec<ClbitId> {
+        match self {
+            Self::ClbitRead(c) => vec![*c],
+            Self::ClbitSliceRead { clbits } => clbits.clone(),
+            _ => vec![],
         }
     }
 }
 
-pub fn const_variant_name(v: ConstVal) -> &'static str {
+pub fn const_variant_name(v: &ConstVal) -> &'static str {
     match v {
         ConstVal::Int(_) => "integer",
         ConstVal::Float(_) => "floating-point",
         ConstVal::Bool(_) => "boolean",
         ConstVal::BitString { .. } => "bitstring",
+        ConstVal::Uint(_) => "unsigned integer",
+        ConstVal::Angle(_) => "angle",
+        ConstVal::Bit(_) => "bit",
+        ConstVal::Duration(_) => "duration",
+        ConstVal::Stretch(_) => "stretch",
+        ConstVal::Complex(..) => "complex",
+        ConstVal::ClbitRead(_) | ConstVal::ClbitSliceRead { .. } => "runtime classical bit",
     }
 }
 

@@ -411,7 +411,7 @@ fn emit_if_else(
     else_body: &[Instruction],
     ir: &CircuitIr,
 ) -> Result<Value, CirqEmitError> {
-    let conditions = emit_condition(condition, ir);
+    let conditions = emit_condition(condition, ir)?;
 
     // Then-only: a single classically controlled operation over the then body.
     if else_body.is_empty() {
@@ -428,7 +428,7 @@ fn emit_if_else(
 
     // If/else: two classically controlled operations over complementary conditions,
     // placed in one sub-circuit. Exactly one branch runs depending on the measurement.
-    let negated = negate_condition(condition, ir);
+    let negated = negate_condition(condition, ir)?;
     let then_op = classically_controlled_op(&conditions, then_body, ir)?;
     let else_op = classically_controlled_op(&negated, else_body, ir)?;
 
@@ -474,51 +474,72 @@ fn classically_controlled_op(
 fn negate_condition(
     condition: &rustsetta_ir::ClassicalCondition,
     ir: &CircuitIr,
-) -> Vec<Value> {
+) -> Result<Vec<Value>, CirqEmitError> {
     use rustsetta_ir::ClassicalCondition;
     match condition {
-        ClassicalCondition::BitEq { clbit, expected } => {
-            emit_condition(&ClassicalCondition::BitEq { clbit: *clbit, expected: !*expected }, ir)
-        }
+        ClassicalCondition::BitEq { clbit, expected } => Ok(emit_condition(
+            &ClassicalCondition::BitEq { clbit: *clbit, expected: !*expected },
+            ir,
+)?),
         // A negated multi-bit register equality is not expressible as a single Cirq
         // condition. The lowerer rejects `!=` on multi-bit registers (E006), so a
         // negated RegEq should not reach the emitter; return the positive condition's
         // negation per-bit only when the register is a single bit, else empty (never runs).
         ClassicalCondition::RegEq { clbits, expected, .. } if clbits.len() == 1 => {
             let bit = (expected & 1) == 0;
-            emit_condition(&ClassicalCondition::BitEq { clbit: clbits[0], expected: bit }, ir)
+            Ok(emit_condition(
+                &ClassicalCondition::BitEq { clbit: clbits[0], expected: bit },
+                ir,
+            )?)
         }
-        ClassicalCondition::RegEq { .. } => Vec::new(),
+        ClassicalCondition::RegEq { .. } => Ok(Vec::new()),
+        ClassicalCondition::Not(x) => emit_condition(x, ir),
+        ClassicalCondition::And(..) => Err(CirqEmitError::UnsupportedConstruct {
+            construct: "not".into(),
+            reason: "negated conjunction requires disjunction (De Morgan), which Cirq cannot express".into(),
+        }),
+        ClassicalCondition::Or(a, b) => {
+            let mut v = emit_condition(&ClassicalCondition::Not(a.clone()), ir)?;
+            v.extend(emit_condition(&ClassicalCondition::Not(b.clone()), ir)?);
+            Ok(v)
+        }
+        ClassicalCondition::IntCmp { .. } => Err(CirqEmitError::UnsupportedConstruct {
+            construct: "int_cmp".into(),
+            reason: "integer comparison conditions require runtime classical evaluation".into(),
+        }),
     }
 }
 
 /// Emits a [`rustsetta_ir::ClassicalCondition`] as a list of Cirq condition JSON objects.
-fn emit_condition(condition: &rustsetta_ir::ClassicalCondition, ir: &CircuitIr) -> Vec<Value> {
+fn emit_condition(
+    condition: &rustsetta_ir::ClassicalCondition,
+    ir: &CircuitIr,
+) -> Result<Vec<Value>, CirqEmitError> {
     use rustsetta_ir::ClassicalCondition;
     match condition {
         ClassicalCondition::BitEq { clbit, expected } => {
             let key = clbit_key(*clbit, ir);
             if *expected {
-                vec![cirq_obj! {
+                Ok(vec![cirq_obj! {
                     "cirq_type" => s("KeyCondition"),
                     "key" => measurement_key(&key),
                     "index" => i(-1),
-                }]
+                }])
             } else {
                 // bit != 1  <=>  (bit & 1) != 1
-                vec![cirq_obj! {
+                Ok(vec![cirq_obj! {
                     "cirq_type" => s("BitMaskKeyCondition"),
                     "key" => measurement_key(&key),
                     "index" => i(-1),
                     "target_value" => i(1),
                     "equal_target" => b(false),
                     "bitmask" => i(1),
-                }]
+                }])
             }
         }
         ClassicalCondition::RegEq { clbits, expected, .. } => {
             // Register equality: conjunction of per-bit equalities over the measured bits.
-            clbits
+            Ok(clbits
                 .iter()
                 .enumerate()
                 .map(|(bit_index, &clbit)| {
@@ -533,8 +554,45 @@ fn emit_condition(condition: &rustsetta_ir::ClassicalCondition, ir: &CircuitIr) 
                         "bitmask" => i(1),
                     }
                 })
-                .collect()
+                .collect())
         }
+        ClassicalCondition::And(a, b) => {
+            let mut v = emit_condition(a, ir)?;
+            v.extend(emit_condition(b, ir)?);
+            Ok(v)
+        }
+        ClassicalCondition::Not(x) => match x.as_ref() {
+            ClassicalCondition::BitEq { clbit, expected } => Ok(emit_condition(
+                &ClassicalCondition::BitEq { clbit: *clbit, expected: !*expected },
+                ir,
+            )?),
+            ClassicalCondition::RegEq { .. } => Err(CirqEmitError::UnsupportedConstruct {
+                construct: "not".into(),
+                reason: "negated multi-bit register equality".into(),
+            }),
+            ClassicalCondition::Not(inner) => emit_condition(inner, ir),
+            ClassicalCondition::Or(a, b) => {
+                let mut v = emit_condition(&ClassicalCondition::Not(a.clone()), ir)?;
+                v.extend(emit_condition(&ClassicalCondition::Not(b.clone()), ir)?);
+                Ok(v)
+            }
+            ClassicalCondition::And(..) => Err(CirqEmitError::UnsupportedConstruct {
+                construct: "not".into(),
+                reason: "negated conjunction requires disjunction (De Morgan), which Cirq cannot express".into(),
+            }),
+            ClassicalCondition::IntCmp { .. } => Err(CirqEmitError::UnsupportedConstruct {
+                construct: "int_cmp".into(),
+                reason: "integer comparison conditions require runtime classical evaluation".into(),
+            }),
+        },
+        ClassicalCondition::Or(..) => Err(CirqEmitError::UnsupportedConstruct {
+            construct: "or".into(),
+            reason: "Cirq classically-controlled operations are conjunctions only".into(),
+        }),
+        ClassicalCondition::IntCmp { .. } => Err(CirqEmitError::UnsupportedConstruct {
+            construct: "int_cmp".into(),
+            reason: "integer comparison conditions require runtime classical evaluation".into(),
+        }),
     }
 }
 
