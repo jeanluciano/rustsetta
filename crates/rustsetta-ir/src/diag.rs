@@ -40,6 +40,26 @@ pub struct Diagnostic {
 }
 
 impl Diagnostic {
+    /// Builds a diagnostic of the given `severity`.
+    pub fn new(
+        severity: Severity,
+        code: &'static str,
+        message: impl Into<String>,
+        span: SourceSpan,
+        source_map: &SourceMap,
+        hint: Option<String>,
+    ) -> Self {
+        Self {
+            code: code.to_string(),
+            severity,
+            message: message.into(),
+            span,
+            location: source_map.resolve_span(span),
+            hint,
+        }
+    }
+
+    /// Builds an error-severity diagnostic.
     pub fn error(
         code: &'static str,
         message: impl Into<String>,
@@ -47,16 +67,10 @@ impl Diagnostic {
         source_map: &SourceMap,
         hint: Option<String>,
     ) -> Self {
-        Self {
-            code: code.to_string(),
-            severity: Severity::Error,
-            message: message.into(),
-            span,
-            location: source_map.resolve_span(span),
-            hint,
-        }
+        Self::new(Severity::Error, code, message, span, source_map, hint)
     }
 
+    /// Builds a warning-severity diagnostic.
     pub fn warning(
         code: &'static str,
         message: impl Into<String>,
@@ -64,16 +78,10 @@ impl Diagnostic {
         source_map: &SourceMap,
         hint: Option<String>,
     ) -> Self {
-        Self {
-            code: code.to_string(),
-            severity: Severity::Warning,
-            message: message.into(),
-            span,
-            location: source_map.resolve_span(span),
-            hint,
-        }
+        Self::new(Severity::Warning, code, message, span, source_map, hint)
     }
 
+    /// Builds a hint-severity diagnostic.
     pub fn hint_diag(
         code: &'static str,
         message: impl Into<String>,
@@ -81,14 +89,7 @@ impl Diagnostic {
         source_map: &SourceMap,
         hint: Option<String>,
     ) -> Self {
-        Self {
-            code: code.to_string(),
-            severity: Severity::Hint,
-            message: message.into(),
-            span,
-            location: source_map.resolve_span(span),
-            hint,
-        }
+        Self::new(Severity::Hint, code, message, span, source_map, hint)
     }
 
     pub fn render(&self, source_map: &SourceMap) -> String {
