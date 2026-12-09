@@ -83,8 +83,15 @@ impl ParamExpr {
         matches!(self, Self::Const(v) if *v == 0.0)
     }
 
+    /// True when this is a constant equal to 1 within a documented tolerance.
+    ///
+    /// Angles are built from expressions like `pi / 2`, whose floating-point
+    /// rounding error is ~1e-16, so an `f64::EPSILON` (2.2e-16) threshold is too
+    /// tight to ever match a computed value. Use a tolerance an order of magnitude
+    /// larger; exact `Const(1.0)` still matches.
     pub fn is_one(&self) -> bool {
-        matches!(self, Self::Const(v) if (*v - 1.0).abs() < f64::EPSILON)
+        const ONE_TOLERANCE: f64 = 1e-12;
+        matches!(self, Self::Const(v) if (*v - 1.0).abs() < ONE_TOLERANCE)
     }
 
     pub fn scale(self, factor: f64) -> Self {
