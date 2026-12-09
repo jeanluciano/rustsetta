@@ -190,9 +190,18 @@ rustsetta-syntax  ──►  rustsetta-ir  ──┬──►  rustsetta-cirq
 
 - Runtime-dependent `while` loops and measurement-bounded `for` loops
 - `switch` / `case` and classical `def` subroutines with quantum arguments
+- `nop`, `box`, `break`, `continue` statements (recognized, deferred with `E006`)
 - Arbitrary runtime classical bit arithmetic
 - Full OpenPulse `cal` / `defcalgrammar` waveform lowering (captured as opaque `DefcalStub`)
 - OpenQASM 2.0 compatibility mode and `IR -> OpenQASM` pretty-printing (planned v0.2)
+
+### Specification parity
+
+A full feature-parity matrix against the [OpenQASM 3.0 language
+specification](https://openqasm.com/language/index.html) and the
+[official ANTLR grammar](https://openqasm.com/grammar/index.html) — including a
+generated grammar-rule coverage table, a reference-parser cross-check corpus, and an
+official-examples parity snapshot — lives in [`docs/openqasm3_parity.md`](docs/openqasm3_parity.md).
 
 ---
 

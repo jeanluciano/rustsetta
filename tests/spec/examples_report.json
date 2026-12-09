@@ -1,0 +1,86 @@
+{
+  "adder.qasm": {
+    "reference_parses": true,
+    "rustsetta": "deferred"
+  },
+  "alignment.qasm": {
+    "reference_parses": true,
+    "rustsetta": "error"
+  },
+  "arrays.qasm": {
+    "reference_parses": true,
+    "rustsetta": "deferred"
+  },
+  "cphase.qasm": {
+    "reference_parses": true,
+    "rustsetta": "error"
+  },
+  "dd.qasm": {
+    "reference_parses": true,
+    "rustsetta": "deferred"
+  },
+  "defcal.qasm": {
+    "reference_parses": true,
+    "rustsetta": "deferred"
+  },
+  "gateteleport.qasm": {
+    "reference_parses": true,
+    "rustsetta": "deferred"
+  },
+  "inverseqft1.qasm": {
+    "reference_parses": true,
+    "rustsetta": "deferred"
+  },
+  "inverseqft2.qasm": {
+    "reference_parses": true,
+    "rustsetta": "compiles"
+  },
+  "ipe.qasm": {
+    "reference_parses": true,
+    "rustsetta": "deferred"
+  },
+  "msd.qasm": {
+    "reference_parses": true,
+    "rustsetta": "deferred"
+  },
+  "qec.qasm": {
+    "reference_parses": true,
+    "rustsetta": "deferred"
+  },
+  "qft.qasm": {
+    "reference_parses": true,
+    "rustsetta": "compiles"
+  },
+  "qpt.qasm": {
+    "reference_parses": true,
+    "rustsetta": "compiles"
+  },
+  "rb.qasm": {
+    "reference_parses": true,
+    "rustsetta": "compiles"
+  },
+  "rus.qasm": {
+    "reference_parses": true,
+    "rustsetta": "deferred"
+  },
+  "scqec.qasm": {
+    "reference_parses": true,
+    "rustsetta": "deferred"
+  },
+  "t1.qasm": {
+    "reference_parses": true,
+    "rustsetta": "deferred"
+  },
+  "teleport.qasm": {
+    "reference_parses": true,
+    "rustsetta": "compiles"
+  },
+  "varteleport.qasm": {
+    "reference_parses": true,
+    "rustsetta": "deferred"
+  },
+  "vqe.qasm": {
+    "reference_parses": true,
+    "rustsetta": "deferred"
+  }
+}

@@ -23,6 +23,7 @@ dev = [
     "nbval>=0.11",
     "ipykernel>=6.0",
     "nbformat>=5.0",
+    "openqasm3[parser]>=1.0,<2.0",
 ]
 
 [tool.maturin]
@@ -33,5 +34,6 @@ module-name = "rustsetta._native"
 [tool.pytest.ini_options]
 markers = [
     "notebooks: execute notebook chapters with nbval",
+    "spec: OpenQASM 3.0 spec-conformance corpus tests",
 ]
 testpaths = ["tests"]
