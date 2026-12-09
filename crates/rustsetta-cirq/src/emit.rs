@@ -26,8 +26,12 @@ pub enum CirqEmitError {
     /// A symbolic duration cannot be converted to a concrete picosecond value.
     #[error("duration value is symbolic and cannot be serialized to a concrete picosecond count")]
     SymbolicDuration,
+    /// A gate modifier (e.g. `pow(k)`) cannot be applied to the target gate in a way
+    /// Cirq can represent. Emitting the un-modified gate would produce a wrong unitary,
+    /// so emission is refused instead.
+    #[error("{reason}")]
+    UnsupportedModifier { reason: String },
 }
-
 /// Emits a [`CircuitIr`] as a Cirq native JSON string.
 pub fn emit_circuit_json(ir: &CircuitIr) -> Result<String, CirqEmitError> {
     let value = emit_circuit_value(ir)?;
@@ -175,7 +179,8 @@ fn emit_gate_into(
     let mapped = map_atomic_gate(name, params, modifiers)
         .ok_or_else(|| CirqEmitError::UnknownGate {
             name: name.to_string(),
-        })?;
+        })?
+        .map_err(|reason| CirqEmitError::UnsupportedModifier { reason })?;
 
     // The IR lays out control wires first (from `ctrl @`/`negctrl @` modifiers), then any
     // inherent-control gate's control wire, then targets. `mapped.controls` carries the

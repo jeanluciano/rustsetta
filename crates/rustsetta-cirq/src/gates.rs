@@ -41,11 +41,14 @@ pub struct MappedGate {
 /// Maps an IR gate name + parameters + modifiers to Cirq gate JSON.
 ///
 /// Returns `None` if the gate name is not a recognized atomic standard gate.
+/// Returns `Err(reason)` if a modifier (e.g. `pow(k)`) cannot be applied to the
+/// mapped gate in a way that preserves the unitary; the caller must refuse emission
+/// rather than silently drop the modifier.
 pub fn map_atomic_gate(
     name: &str,
     params: &[ParamExpr],
     modifiers: &GateModifiers,
-) -> Option<MappedGate> {
+) -> Option<Result<MappedGate, String>> {
     let (base, inherent_controls) = map_base_gate(name, params)?;
     Some(apply_modifiers(base, params, modifiers, name, inherent_controls))
 }
@@ -172,21 +175,32 @@ fn pow_gate_dyn(cirq_type: &str, exponent: Value, global_shift: f64) -> Value {
 
 /// Applies adjoint and power modifiers to a base gate JSON, and records control polarities
 /// (inherent + modifier) so the emitter can build a `ControlledOperation`.
+///
+/// Returns `Err(reason)` when a `pow(k)` modifier cannot be applied to the mapped gate
+/// (e.g. symbolic exponent, or a gate with no `exponent` field such as `IdentityGate` or
+/// `CSwapGate`). Silently dropping the modifier would emit a different unitary, so the
+/// caller must refuse emission instead.
 fn apply_modifiers(
     base: Value,
     params: &[ParamExpr],
     modifiers: &GateModifiers,
     name: &str,
     inherent_controls: Vec<ControlPolarity>,
-) -> MappedGate {
+) -> Result<MappedGate, String> {
     let mut gate = base;
     let mut pre_control_ops = Vec::new();
     let mut global_phase_compensation = None;
 
     // Power: G(e, gs)^k = G(k·e, gs) — scale exponent, keep global_shift.
     if !modifiers.power.is_one() {
-        if let Some(scaled) = scale_pow_gate(&gate, &modifiers.power) {
-            gate = scaled;
+        match scale_pow_gate(&gate, &modifiers.power) {
+            Some(scaled) => gate = scaled,
+            None => {
+                return Err(format!(
+                    "pow({}) cannot be applied to gate '{name}'",
+                    describe_param(&modifiers.power)
+                ));
+            }
         }
     }
 
@@ -216,11 +230,20 @@ fn apply_modifiers(
     let mut controls = inherent_controls;
     controls.extend(modifiers.controls.iter().copied());
 
-    MappedGate {
+    Ok(MappedGate {
         gate,
         controls,
         pre_control_ops,
         global_phase_compensation,
+    })
+}
+
+/// Renders a [`ParamExpr`] for an error message.
+fn describe_param(expr: &ParamExpr) -> String {
+    match expr {
+        ParamExpr::Const(c) => format!("{c}"),
+        ParamExpr::Symbol(s) => s.clone(),
+        _ => "<symbolic>".to_string(),
     }
 }
 
