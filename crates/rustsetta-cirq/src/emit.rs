@@ -50,10 +50,9 @@ pub fn emit_circuit_value(ir: &CircuitIr) -> Result<Value, CirqEmitError> {
         let mut op_jsons = emit_moment(ops, ir)?;
         // The circuit's accumulated global phase is emitted as a zero-qubit
         // GlobalPhaseGate in the first moment (Cirq has no circuit-level phase field).
-        if ir.global_phase.as_const() == Some(0.0) && moment_jsons.is_empty() {
-            // no phase to emit
-        } else if let Some(phase_op) = global_phase_op(&ir.global_phase) {
-            if moment_jsons.is_empty() {
+        // `global_phase_op` already returns None for a zero phase.
+        if moment_jsons.is_empty() {
+            if let Some(phase_op) = global_phase_op(&ir.global_phase) {
                 op_jsons.push(phase_op);
             }
         }
