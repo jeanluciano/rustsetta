@@ -2055,12 +2055,52 @@ impl<'a> Lowerer<'a> {
             "sin" => x.sin(),
             "cos" => x.cos(),
             "tan" => x.tan(),
-            "asin" | "arcsin" => x.asin(),
-            "acos" | "arccos" => x.acos(),
+            "asin" | "arcsin" => {
+                if !(-1.0..=1.0).contains(&x) {
+                    return Err(self.err(
+                        "E006",
+                        format!("'{name}' argument {x} is outside the domain [-1, 1]"),
+                        span,
+                        None,
+                    ));
+                }
+                x.asin()
+            }
+            "acos" | "arccos" => {
+                if !(-1.0..=1.0).contains(&x) {
+                    return Err(self.err(
+                        "E006",
+                        format!("'{name}' argument {x} is outside the domain [-1, 1]"),
+                        span,
+                        None,
+                    ));
+                }
+                x.acos()
+            }
             "atan" | "arctan" => x.atan(),
             "exp" => x.exp(),
-            "ln" | "log" => x.ln(),
-            "sqrt" => x.sqrt(),
+            "ln" | "log" => {
+                if x <= 0.0 {
+                    return Err(self.err(
+                        "E006",
+                        format!("'{name}' argument {x} must be positive"),
+                        span,
+                        None,
+                    ));
+                }
+                x.ln()
+            }
+            "sqrt" => {
+                if x < 0.0 {
+                    return Err(self.err(
+                        "E006",
+                        format!("'{name}' of a negative value ({x}) requires complex support, which is deferred beyond v0.1"),
+                        span,
+                        Some("Use a non-negative argument or bind the value to a non-negative constant.".into()),
+                    ));
+                }
+                x.sqrt()
+            }
             _ => {
                 return Err(self.err(
                     "E004",
@@ -2070,6 +2110,14 @@ impl<'a> Lowerer<'a> {
                 ))
             }
         };
+        if !res.is_finite() {
+            return Err(self.err(
+                "E006",
+                format!("math function '{name}' produced a non-finite result ({res})"),
+                span,
+                None,
+            ));
+        }
         Ok(res)
     }
 
