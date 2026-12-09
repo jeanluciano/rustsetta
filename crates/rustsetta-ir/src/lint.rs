@@ -75,6 +75,12 @@ pub fn lint_source_with_limits(
 }
 
 #[allow(clippy::too_many_arguments)]
+// `seen_keys` deduplicates W001 warnings by `(code, span)`, so a loop-unrolled
+// body yields one actionable warning rather than N duplicates. The trade-off:
+// two genuinely different non-basis gates landing on the exact same source span
+// (e.g. two inlined gates from one `ctrl @ g` call site) collapse to a single
+// warning. That is acceptable for a lint pass — the span still points at the
+// offending source location.
 fn lint_block(
     instrs: &[Instruction],
     basis_gates: Option<&[String]>,
