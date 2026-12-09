@@ -1210,14 +1210,16 @@ impl<'a> Lowerer<'a> {
         let num_ctrls = mods.controls.len();
         let (ctrl_qubits, target_qubits) = all_qubits.split_at(num_ctrls);
 
-        // Snapshot caller scopes
-        let saved_qubits = self.qubit_env.clone();
-        let saved_params = self.param_env.clone();
-        let saved_consts = self.const_env.clone();
+        // Snapshot caller scopes by moving the live maps out (O(1), no deep clone);
+        // fresh empty maps take their place for the gate body.
+        let saved_qubits = std::mem::take(&mut self.qubit_env);
+        let saved_params = std::mem::take(&mut self.param_env);
+        let saved_consts = std::mem::take(&mut self.const_env);
         let saved_gphase = self.global_phase.clone();
         let saved_in_gate = self.in_gate_body;
-
-        self.qubit_env.clear();
+        self.qubit_env = HashMap::new();
+        self.param_env = HashMap::new();
+        self.const_env = HashMap::new();
         for (formal_q, &actual_q) in decl.qubits.iter().zip(target_qubits.iter()) {
             self.qubit_env.insert(formal_q.clone(), vec![actual_q]);
         }
