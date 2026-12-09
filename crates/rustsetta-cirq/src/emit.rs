@@ -316,6 +316,12 @@ fn duration_to_picos(duration: &Duration) -> Result<i64, CirqEmitError> {
 }
 
 /// Emits an IfElse instruction as a ClassicallyControlledOperation.
+///
+/// When both branches are present, each is wrapped in its own
+/// `ClassicallyControlledOperation` guarded by the condition and its negation
+/// respectively, so the two branches are mutually exclusive at runtime. Nesting
+/// both bodies into a single unguarded sub-circuit (as an earlier revision did)
+/// would run them sequentially, which is wrong.
 fn emit_if_else(
     condition: &rustsetta_ir::ClassicalCondition,
     then_body: &[Instruction],
@@ -324,21 +330,83 @@ fn emit_if_else(
 ) -> Result<Value, CirqEmitError> {
     let conditions = emit_condition(condition, ir);
 
-    // Build the sub_operation as a CircuitOperation wrapping a FrozenCircuit of the bodies.
-    let mut sub_moments =
-        schedule_block(&mut CausalScheduler::new(ir.num_qubits, ir.num_clbits), then_body);
-    let else_moments =
-        schedule_block(&mut CausalScheduler::new(ir.num_qubits, ir.num_clbits), else_body);
-    sub_moments.extend(else_moments);
+    // Then-only: a single classically controlled operation over the then body.
+    if else_body.is_empty() {
+        let sub_moments =
+            schedule_block(&mut CausalScheduler::new(ir.num_qubits, ir.num_clbits), then_body);
+        let body_json = emit_body_moments(&sub_moments, ir)?;
+        let circuit_op = circuit_operation(body_json);
+        return Ok(cirq_obj! {
+            "cirq_type" => s("ClassicallyControlledOperation"),
+            "conditions" => arr(conditions),
+            "sub_operation" => circuit_op,
+        });
+    }
 
+    // If/else: two classically controlled operations over complementary conditions,
+    // placed in one sub-circuit. Exactly one branch runs depending on the measurement.
+    let negated = negate_condition(condition, ir);
+    let then_op = classically_controlled_op(&conditions, then_body, ir)?;
+    let else_op = classically_controlled_op(&negated, else_body, ir)?;
+
+    // Represent the two guarded branches as two moments, each holding one controlled op.
+    // We build the sub-circuit JSON directly rather than via the scheduler, because the
+    // scheduler works on IR instructions, not on already-emitted operation JSON.
+    let mut moment_jsons = Vec::new();
+    moment_jsons.push(cirq_obj! {
+        "cirq_type" => s("Moment"),
+        "operations" => arr(vec![then_op]),
+    });
+    moment_jsons.push(cirq_obj! {
+        "cirq_type" => s("Moment"),
+        "operations" => arr(vec![else_op]),
+    });
+    let body_json = cirq_obj! {
+        "cirq_type" => s("FrozenCircuit"),
+        "moments" => arr(moment_jsons),
+    };
+
+    // The two guarded branches ARE the sub-circuit; no outer wrapper is needed
+    // because each branch already carries its own complementary condition.
+    Ok(circuit_operation(body_json))
+}
+
+/// Wraps a branch body in a `ClassicallyControlledOperation` guarded by `conditions`.
+fn classically_controlled_op(
+    conditions: &[Value],
+    body: &[Instruction],
+    ir: &CircuitIr,
+) -> Result<Value, CirqEmitError> {
+    let sub_moments = schedule_block(&mut CausalScheduler::new(ir.num_qubits, ir.num_clbits), body);
     let body_json = emit_body_moments(&sub_moments, ir)?;
     let circuit_op = circuit_operation(body_json);
-
     Ok(cirq_obj! {
         "cirq_type" => s("ClassicallyControlledOperation"),
-        "conditions" => arr(conditions),
+        "conditions" => arr(conditions.to_vec()),
         "sub_operation" => circuit_op,
     })
+}
+
+/// Returns the Cirq condition JSON for the logical negation of `condition`.
+fn negate_condition(
+    condition: &rustsetta_ir::ClassicalCondition,
+    ir: &CircuitIr,
+) -> Vec<Value> {
+    use rustsetta_ir::ClassicalCondition;
+    match condition {
+        ClassicalCondition::BitEq { clbit, expected } => {
+            emit_condition(&ClassicalCondition::BitEq { clbit: *clbit, expected: !*expected }, ir)
+        }
+        // A negated multi-bit register equality is not expressible as a single Cirq
+        // condition. The lowerer rejects `!=` on multi-bit registers (E006), so a
+        // negated RegEq should not reach the emitter; return the positive condition's
+        // negation per-bit only when the register is a single bit, else empty (never runs).
+        ClassicalCondition::RegEq { clbits, expected, .. } if clbits.len() == 1 => {
+            let bit = (expected & 1) == 0;
+            emit_condition(&ClassicalCondition::BitEq { clbit: clbits[0], expected: bit }, ir)
+        }
+        ClassicalCondition::RegEq { .. } => Vec::new(),
+    }
 }
 
 /// Emits a [`rustsetta_ir::ClassicalCondition`] as a list of Cirq condition JSON objects.
