@@ -111,7 +111,13 @@ fn rational_from_f64(x: f64) -> Option<Value> {
     let mut k: i64 = 1;
     let mut val = x;
     for _ in 0..32 {
-        let a = val.floor() as i64;
+        // `val.floor()` can exceed i64 range after `1.0 / frac` on a tiny fraction;
+        // bail out instead of letting the `as i64` cast saturate to a wrong value.
+        let floored = val.floor();
+        if !(i64::MIN as f64..=i64::MAX as f64).contains(&floored) {
+            return None;
+        }
+        let a = floored as i64;
         let h_new = a.checked_mul(h)?.checked_add(h_prev)?;
         let k_new = a.checked_mul(k)?.checked_add(k_prev)?;
         // Bound denominator to avoid huge rationals from irrational inputs.
