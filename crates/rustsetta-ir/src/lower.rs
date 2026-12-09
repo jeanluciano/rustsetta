@@ -1808,9 +1808,15 @@ impl<'a> Lowerer<'a> {
                 let r = self.eval_const_val(rhs)?;
                 match (l, r) {
                     (ConstVal::Int(a), ConstVal::Int(b)) => match op {
-                        BinaryOp::Add => Ok(ConstVal::Int(a.wrapping_add(b))),
-                        BinaryOp::Sub => Ok(ConstVal::Int(a.wrapping_sub(b))),
-                        BinaryOp::Mul => Ok(ConstVal::Int(a.wrapping_mul(b))),
+                        BinaryOp::Add => a.checked_add(b).map(ConstVal::Int).ok_or_else(|| {
+                            self.err("E006", format!("integer overflow in constant expression: {a} + {b}"), *span, None)
+                        }),
+                        BinaryOp::Sub => a.checked_sub(b).map(ConstVal::Int).ok_or_else(|| {
+                            self.err("E006", format!("integer overflow in constant expression: {a} - {b}"), *span, None)
+                        }),
+                        BinaryOp::Mul => a.checked_mul(b).map(ConstVal::Int).ok_or_else(|| {
+                            self.err("E006", format!("integer overflow in constant expression: {a} * {b}"), *span, None)
+                        }),
                         BinaryOp::Div => {
                             if b == 0 {
                                 Err(self.err("E006", "division by zero", *span, None))
@@ -1826,17 +1832,34 @@ impl<'a> Lowerer<'a> {
                             }
                         }
                         BinaryOp::Pow => {
-                            if b >= 0 {
-                                Ok(ConstVal::Int(a.wrapping_pow(b as u32)))
-                            } else {
+                            if b < 0 {
                                 Ok(ConstVal::Float((a as f64).powi(b as i32)))
+                            } else {
+                                let exp = u32::try_from(b).map_err(|_| {
+                                    self.err("E006", format!("integer power exponent {b} too large for constant folding"), *span, None)
+                                })?;
+                                a.checked_pow(exp).map(ConstVal::Int).ok_or_else(|| {
+                                    self.err("E006", format!("integer overflow in constant expression: {a} ** {b}"), *span, None)
+                                })
                             }
                         }
                         BinaryOp::BitAnd => Ok(ConstVal::Int(a & b)),
                         BinaryOp::BitOr => Ok(ConstVal::Int(a | b)),
                         BinaryOp::BitXor => Ok(ConstVal::Int(a ^ b)),
-                        BinaryOp::Shl => Ok(ConstVal::Int(a.wrapping_shl(b as u32))),
-                        BinaryOp::Shr => Ok(ConstVal::Int(a.wrapping_shr(b as u32))),
+                        BinaryOp::Shl => {
+                            let shift = u32::try_from(b).map_err(|_| {
+                                self.err("E006", format!("shift amount {b} out of range for constant folding"), *span, None)
+                            })?;
+                            a.checked_shl(shift).map(ConstVal::Int).ok_or_else(|| {
+                                self.err("E006", format!("integer overflow in constant expression: {a} << {b}"), *span, None)
+                            })
+                        }
+                        BinaryOp::Shr => {
+                            let shift = u32::try_from(b).map_err(|_| {
+                                self.err("E006", format!("shift amount {b} out of range for constant folding"), *span, None)
+                            })?;
+                            Ok(ConstVal::Int(a.checked_shr(shift).unwrap_or(0)))
+                        }
                         BinaryOp::Eq => Ok(ConstVal::Bool(a == b)),
                         BinaryOp::Ne => Ok(ConstVal::Bool(a != b)),
                         BinaryOp::Lt => Ok(ConstVal::Bool(a < b)),
