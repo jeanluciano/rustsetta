@@ -162,6 +162,41 @@ fn lint_block(
                     diags,
                 );
             }
+            Instruction::While { body, .. } => {
+                lint_block(
+                    body,
+                    basis_gates,
+                    source_map,
+                    touched_qubits,
+                    measured_qubits,
+                    seen_keys,
+                    diags,
+                );
+            }
+            Instruction::Switch { cases, default, .. } => {
+                for case in cases {
+                    lint_block(
+                        &case.body,
+                        basis_gates,
+                        source_map,
+                        touched_qubits,
+                        measured_qubits,
+                        seen_keys,
+                        diags,
+                    );
+                }
+                if let Some(d) = default {
+                    lint_block(
+                        d,
+                        basis_gates,
+                        source_map,
+                        touched_qubits,
+                        measured_qubits,
+                        seen_keys,
+                        diags,
+                    );
+                }
+            }
         }
     }
 }

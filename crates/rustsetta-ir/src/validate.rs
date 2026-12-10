@@ -114,6 +114,48 @@ fn validate_block(
                 validate_block(then_body, num_qubits, num_clbits, source_map, diags);
                 validate_block(else_body, num_qubits, num_clbits, source_map, diags);
             }
+            Instruction::While {
+                condition,
+                body,
+                span,
+            } => {
+                for c in condition.referenced_clbits() {
+                    if c >= num_clbits {
+                        diags.push(Diagnostic::error(
+                            "E003",
+                            format!("condition classical bit {c} out of bounds (circuit has {num_clbits} classical bits)"),
+                            *span,
+                            source_map,
+                            None,
+                        ));
+                    }
+                }
+                validate_block(body, num_qubits, num_clbits, source_map, diags);
+            }
+            Instruction::Switch {
+                selector,
+                cases,
+                default,
+                span,
+            } => {
+                for c in selector.referenced_clbits() {
+                    if c >= num_clbits {
+                        diags.push(Diagnostic::error(
+                            "E003",
+                            format!("selector classical bit {c} out of bounds (circuit has {num_clbits} classical bits)"),
+                            *span,
+                            source_map,
+                            None,
+                        ));
+                    }
+                }
+                for case in cases {
+                    validate_block(&case.body, num_qubits, num_clbits, source_map, diags);
+                }
+                if let Some(d) = default {
+                    validate_block(d, num_qubits, num_clbits, source_map, diags);
+                }
+            }
             Instruction::Box { body, .. } => {
                 validate_block(body, num_qubits, num_clbits, source_map, diags);
             }

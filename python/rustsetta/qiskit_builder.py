@@ -197,6 +197,13 @@ def _emit_instruction(qc, instr: Dict[str, Any], params: Dict[str, Any], Paramet
         _emit_if_else(qc, instr, params, Parameter)
     elif op == "defcal_stub":
         pass  # calibration metadata; no unitary effect
+    elif op in ("while", "switch"):
+        from . import QasmError
+
+        raise QasmError(
+            f"'{op}' control flow is not representable in the Qiskit builder "
+            "(dynamic classical control flow requires runtime evaluation; lands in a later phase)"
+        )
     else:
         raise ValueError(f"unsupported instruction op: {op}")
 

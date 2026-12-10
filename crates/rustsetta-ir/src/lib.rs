@@ -12,7 +12,7 @@ pub use diag::{Diagnostic, LintReport, Severity};
 pub use ir::{
     CircuitIr, ClassicalCondition, ClbitId, CompileLimits, ConstVal, ControlPolarity, Duration,
     GateModifiers, InputParamDecl, Instruction, IntCmpOp, ParamExpr, QubitId, RegisterDecl,
-    TimeUnit,
+    SwitchCase, TimeUnit,
 };
 pub use scalar_kernel::{
     ScalarBinOp, ScalarCastTarget, ScalarError, ScalarUnaryOp, ScalarVal,

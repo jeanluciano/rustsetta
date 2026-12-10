@@ -177,6 +177,12 @@ pub fn to_stim_circuit_with(
                 i += 1;
             }
             Instruction::IfElse { .. } => return Err(StimEmitError::UnsupportedControlFlow),
+            Instruction::While { .. } => {
+                return Err(StimEmitError::UnsupportedConstruct("while".to_string()))
+            }
+            Instruction::Switch { .. } => {
+                return Err(StimEmitError::UnsupportedConstruct("switch".to_string()))
+            }
             Instruction::DefcalStub { name, .. } => {
                 return Err(StimEmitError::NonCliffordGate(format!("defcal:{name}")))
             }

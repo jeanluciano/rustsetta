@@ -399,6 +399,17 @@ pub enum Instruction {
         else_body: Vec<Instruction>,
         span: SourceSpan,
     },
+    While {
+        condition: ClassicalCondition,
+        body: Vec<Instruction>,
+        span: SourceSpan,
+    },
+    Switch {
+        selector: ClassicalCondition,
+        cases: Vec<SwitchCase>,
+        default: Option<Vec<Instruction>>,
+        span: SourceSpan,
+    },
     DefcalStub {
         name: String,
         qubits: Vec<QubitId>,
@@ -433,6 +444,13 @@ pub enum Instruction {
         block: String,
         span: SourceSpan,
     },
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SwitchCase {
+    pub values: Vec<ConstVal>,
+    pub body: Vec<Instruction>,
+    pub span: SourceSpan,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

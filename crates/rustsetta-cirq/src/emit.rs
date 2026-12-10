@@ -164,6 +164,18 @@ fn emit_instruction_into(
         } => {
             out.push(emit_if_else(condition, then_body, else_body, ir)?);
         }
+        Instruction::While { .. } => {
+            return Err(CirqEmitError::UnsupportedConstruct {
+                construct: "while".to_string(),
+                reason: "while loops are not representable in Cirq v0.1".to_string(),
+            });
+        }
+        Instruction::Switch { .. } => {
+            return Err(CirqEmitError::UnsupportedConstruct {
+                construct: "switch".to_string(),
+                reason: "switch statements are not representable in Cirq v0.1".to_string(),
+            });
+        }
         Instruction::DefcalStub { .. } => {
             // defcal stubs are calibration metadata with no unitary semantics; emit nothing.
         }

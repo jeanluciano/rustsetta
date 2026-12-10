@@ -138,6 +138,10 @@ struct Lowerer<'a> {
     call_stack: Vec<String>,
     total_emitted_instructions: usize,
     in_gate_body: bool,
+    /// Nesting depth of classical control-flow loops (`while`/`switch`/`for`).
+    /// `break`/`continue` use this to distinguish "outside a loop" from
+    /// "inside a loop but not representable in the IR".
+    loop_depth: usize,
 }
 
 impl<'a> Lowerer<'a> {
@@ -167,6 +171,7 @@ impl<'a> Lowerer<'a> {
             call_stack: Vec::new(),
             total_emitted_instructions: 0,
             in_gate_body: false,
+            loop_depth: 0,
         }
     }
 
@@ -658,6 +663,107 @@ impl<'a> Lowerer<'a> {
                 )
             }
 
+            Stmt::While {
+                condition,
+                body,
+                span,
+            } => {
+                if self.in_gate_body {
+                    return Err(self.err(
+                        "E006",
+                        "classical 'while' loop is not permitted inside a unitary 'gate' body",
+                        *span,
+                        None,
+                    ));
+                }
+                let cond = self.resolve_classical_condition(condition)?;
+                let mut lowered = Vec::new();
+                let saved_depth = self.loop_depth;
+                self.loop_depth += 1;
+                for s in body {
+                    self.lower_stmt(s, &mut lowered)?;
+                }
+                self.loop_depth = saved_depth;
+                self.push_instr(
+                    out,
+                    Instruction::While {
+                        condition: cond,
+                        body: lowered,
+                        span: *span,
+                    },
+                    *span,
+                )
+            }
+
+            Stmt::Switch {
+                selector,
+                cases,
+                default,
+                span,
+            } => {
+                if self.in_gate_body {
+                    return Err(self.err(
+                        "E006",
+                        "classical 'switch' statement is not permitted inside a unitary 'gate' body",
+                        *span,
+                        None,
+                    ));
+                }
+                // Selector is encoded as an `IntCmp{Eq, Int(0)}` placeholder
+                // canonicalized through `canonicalize_intcmp`. Emitters reject
+                // `Switch` regardless (policy D8), so the placeholder `rhs` is
+                // never semantically consumed; the shape only needs to be
+                // representable and carry `referenced_clbits` for validation.
+                let selector_val = self.eval_runtime_value(selector)?;
+                let selector_cond = ClassicalCondition::IntCmp {
+                    lhs: Box::new(selector_val),
+                    op: IntCmpOp::Eq,
+                    rhs: Box::new(ConstVal::Int(0)),
+                };
+                let selector_cond =
+                    self.canonicalize_intcmp(selector_cond.clone()).unwrap_or(selector_cond);
+
+                let saved_depth = self.loop_depth;
+                self.loop_depth += 1;
+
+                let mut lowered_cases = Vec::new();
+                for case in cases {
+                    let mut values = Vec::new();
+                    for v in &case.values {
+                        values.push(self.eval_const_val(v)?);
+                    }
+                    let mut body = Vec::new();
+                    for s in &case.body {
+                        self.lower_stmt(s, &mut body)?;
+                    }
+                    lowered_cases.push(SwitchCase {
+                        values,
+                        body,
+                        span: case.span,
+                    });
+                }
+                let mut lowered_default = None;
+                if let Some(db) = default {
+                    let mut body = Vec::new();
+                    for s in db {
+                        self.lower_stmt(s, &mut body)?;
+                    }
+                    lowered_default = Some(body);
+                }
+                self.loop_depth = saved_depth;
+
+                self.push_instr(
+                    out,
+                    Instruction::Switch {
+                        selector: selector_cond,
+                        cases: lowered_cases,
+                        default: lowered_default,
+                        span: *span,
+                    },
+                    *span,
+                )
+            }
+
             Stmt::For {
                 var_name,
                 iterable,
@@ -704,12 +810,14 @@ impl<'a> Lowerer<'a> {
                 )
             }
 
-            Stmt::Break { span } | Stmt::Continue { span } => Err(self.err(
-                "E006",
-                "break/continue outside a loop",
-                *span,
-                None,
-            )),
+            Stmt::Break { span } | Stmt::Continue { span } => {
+                let msg = if self.loop_depth == 0 {
+                    "break/continue outside a loop"
+                } else {
+                    "break/continue inside while/switch is not representable in the current IR"
+                };
+                Err(self.err("E006", msg, *span, None))
+            }
 
             Stmt::Unsupported { construct, span } => Err(self.err(
                 "E006",
@@ -936,6 +1044,8 @@ impl<'a> Lowerer<'a> {
         let prev_const = self.const_env.get(&var_name.name).cloned();
         let prev_param = self.param_env.get(&var_name.name).cloned();
 
+        let saved_depth = self.loop_depth;
+        self.loop_depth += 1;
         for val in values {
             let f = val.as_f64();
             self.const_env.insert(var_name.name.clone(), val);
@@ -947,6 +1057,7 @@ impl<'a> Lowerer<'a> {
                 self.lower_stmt(s, out)?;
             }
         }
+        self.loop_depth = saved_depth;
 
         match prev_const {
             Some(old) => {
@@ -974,12 +1085,35 @@ impl<'a> Lowerer<'a> {
     ) -> Result<Vec<ConstVal>, Diagnostic> {
         match iterable {
             ForIterable::Range(range) => {
+                // A range bound fed by a measurement (`ClbitRead`/`ClbitSliceRead`)
+                // cannot be folded at compile time; report the specific diagnostic
+                // rather than the generic "unbound constant identifier" E004.
+                let check_bound = |this: &Self, e: &Expr| -> Result<(), Diagnostic> {
+                    match this.eval_runtime_value(e) {
+                        Ok(ConstVal::ClbitRead(_)) | Ok(ConstVal::ClbitSliceRead { .. }) => {
+                            Err(this.err(
+                                "E006",
+                                "measurement-bounded for loops require runtime classical evaluation",
+                                range.span,
+                                None,
+                            ))
+                        }
+                        Ok(_) => Ok(()),
+                        Err(e) => Err(e),
+                    }
+                };
                 let start = match &range.start {
-                    Some(e) => self.eval_const_i64(e, "for-loop range start")?,
+                    Some(e) => {
+                        check_bound(self, e)?;
+                        self.eval_const_i64(e, "for-loop range start")?
+                    }
                     None => 0,
                 };
                 let step = match &range.step {
-                    Some(e) => self.eval_const_i64(e, "for-loop range step")?,
+                    Some(e) => {
+                        check_bound(self, e)?;
+                        self.eval_const_i64(e, "for-loop range step")?
+                    }
                     None => 1,
                 };
                 let stop_expr = range.stop.as_ref().ok_or_else(|| {
@@ -990,6 +1124,7 @@ impl<'a> Lowerer<'a> {
                         None,
                     )
                 })?;
+                check_bound(self, stop_expr)?;
                 let stop = self.eval_const_i64(stop_expr, "for-loop range stop")?;
 
                 if step == 0 {
@@ -2796,6 +2931,31 @@ fn stamp_call_span_if_included(instr: &mut Instruction, call_span: SourceSpan) {
             }
             for s in body {
                 stamp_call_span_if_included(s, call_span);
+            }
+        }
+        Instruction::While { body, span, .. } => {
+            if span.file_id.0 != 0 {
+                *span = call_span;
+            }
+            for s in body {
+                stamp_call_span_if_included(s, call_span);
+            }
+        }
+        Instruction::Switch {
+            cases, default, span, ..
+        } => {
+            if span.file_id.0 != 0 {
+                *span = call_span;
+            }
+            for c in cases.iter_mut() {
+                for s in c.body.iter_mut() {
+                    stamp_call_span_if_included(s, call_span);
+                }
+            }
+            if let Some(d) = default {
+                for s in d.iter_mut() {
+                    stamp_call_span_if_included(s, call_span);
+                }
             }
         }
     }

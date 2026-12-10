@@ -169,6 +169,36 @@ pub fn schedule_block(
                     scheduler.advance_clbit(c, m);
                 }
             }
+            Instruction::While {
+                condition, body, ..
+            } => {
+                let clbits = condition.referenced_clbits();
+                let m = scheduler.compute_moment(&[], &clbits);
+                schedule_block(scheduler, body);
+                push_op(&mut moments, m, instruction.clone());
+                for &c in &clbits {
+                    scheduler.advance_clbit(c, m);
+                }
+            }
+            Instruction::Switch {
+                selector,
+                cases,
+                default,
+                ..
+            } => {
+                let clbits = selector.referenced_clbits();
+                let m = scheduler.compute_moment(&[], &clbits);
+                for case in cases {
+                    schedule_block(scheduler, &case.body);
+                }
+                if let Some(d) = default {
+                    schedule_block(scheduler, d);
+                }
+                push_op(&mut moments, m, instruction.clone());
+                for &c in &clbits {
+                    scheduler.advance_clbit(c, m);
+                }
+            }
             Instruction::DefcalStub { qubits, .. } => {
                 let m = scheduler.place(qubits, &[]);
                 push_op(&mut moments, m, instruction.clone());

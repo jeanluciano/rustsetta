@@ -201,6 +201,20 @@ fn instruction_to_py(instr: &Instruction) -> Value {
             "then_body": then_body.iter().map(instruction_to_py).collect::<Vec<_>>(),
             "else_body": else_body.iter().map(instruction_to_py).collect::<Vec<_>>(),
         }),
+        Instruction::While { condition, body, .. } => serde_json::json!({
+            "op": "while",
+            "condition": condition_to_py(condition),
+            "body": body.iter().map(instruction_to_py).collect::<Vec<_>>(),
+        }),
+        Instruction::Switch { selector, cases, default, .. } => serde_json::json!({
+            "op": "switch",
+            "selector": condition_to_py(selector),
+            "cases": cases.iter().map(|c| serde_json::json!({
+                "values": c.values.iter().map(const_val_to_py).collect::<Vec<_>>(),
+                "body": c.body.iter().map(instruction_to_py).collect::<Vec<_>>(),
+            })).collect::<Vec<_>>(),
+            "default": default.as_ref().map(|d| d.iter().map(instruction_to_py).collect::<Vec<_>>()),
+        }),
         Instruction::DefcalStub { name, qubits, .. } => serde_json::json!({
             "op": "defcal_stub",
             "name": name,
