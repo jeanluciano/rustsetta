@@ -31,13 +31,14 @@ human-readable companion to two machine-checkable artifacts:
 |---|---|
 | **Header & includes** | `OPENQASM 3.0;` / `OPENQASM 3;`, `include "stdgates.inc";` (virtual, in-memory) |
 | **Quantum declarations** | `qubit q;`, `qubit[N] q;`, physical qubits `$0`, `$1` (auto-expand width) |
-| **Classical & symbolic** | `bit c;`, `bit[N] c;`, `const int/float/angle/bool x = ...;`, `input float[64]/angle theta;` |
+| **Classical & symbolic** | `bit c;`, `bit[N] c;`, `complex z;` / `complex[4] z;`, `const int/float/angle/bool x = ...;`, `input float[64]/angle theta;`, casts `int(x)`/`uint(x)`/`float(x)`/`angle(x)`/`bool(x)`/`bit(x)`/`complex(x)` |
 | **Indexing & aliases** | `q[i]`, `q[a:b]`, `q[a:step:b]`, `q[{0, 2}]`, `q1 ++ q2`, `let alias = ...;` |
-| **Expressions** | arithmetic, comparisons, bitwise ops, `pi`/`π`, `tau`/`τ`, `euler`/`ℇ`, `sin`/`cos`/`tan`/`asin`/`acos`/`atan`/`exp`/`ln`/`sqrt` |
+| **Expressions** | arithmetic, comparisons, bitwise ops, compound boolean conditions `&&`/`||`/`!`, relational comparisons `<`/`<=`/`>`/`>=` over measured bits, `pi`/`π`, `tau`/`τ`, `euler`/`ℇ`, `sin`/`cos`/`tan`/`asin`/`acos`/`atan`/`exp`/`ln`/`sqrt` |
 | **Gates & broadcasts** | stdgates, user-defined `gate name(params) qubits { ... }`, register broadcasting, unknown hardware gates |
 | **Modifiers & phase** | `inv @`, `pow(k) @`, `ctrl @`, `ctrl(n) @`, `negctrl @`, `negctrl(n) @`, `gphase(theta);` |
 | **Non-unitary & timing** | `c = measure q;`, `measure q -> c;`, `reset q;`, `barrier [qubit...];`, `delay[100ns] q;`, `delay[50dt] q;` |
-| **Control flow** | compile-time `for <type> i in [a:b]` / `[a:s:b]` / `{...}`, real-time `if (cond) { ... } else { ... }`, `defcal` stubs |
+| **Control flow** | compile-time `for <type> i in [a:b]` / `[a:s:b]` / `{...}`, real-time `if (cond) { ... } else { ... }`, `end;`, `nop`, `box { ... }`, `output <type> <name>;`, `#pragma`/`@annotation` directives, `qreg`/`creg` desugaring, `defcal` stubs |
+| **Classical runtime** | bit-target const assignment `c[i] = 1;`, measured-bit reads in `if` conditions (`ClbitRead`/`ClbitSliceRead`), `IntCmp` relational conditions, `And`/`Or`/`Not` condition trees |
 
 ## Deferred (explicit diagnostics)
 
@@ -47,8 +48,11 @@ mis-compiled:
 
 - Runtime-dependent `while` loops and measurement-bounded `for` loops
 - `switch` / `case` and classical `def` subroutines with quantum arguments
-- `nop`, `box`, `break`, `continue` statements (recognized, routed to `Stmt::Unsupported`
-  with an `E006` deferral diagnostic)
+- `break`/`continue` statements (recognized, deferred with `E006` outside a loop;
+  in-loop deferral lands Phase 3)
+- `nop`/`box`/`end`/`output`/`defcalgrammar`/`cal`/pulsedecal IR nodes (lower to IR,
+  but the Cirq and Stim emitters reject them with `UnsupportedConstruct`; they are
+  grammar-`ir-supported`, not syntax-deferred)
 - Arbitrary runtime classical bit arithmetic
 - Full OpenPulse `cal` / `defcalgrammar` waveform lowering (captured as opaque `DefcalStub`)
 - OpenQASM 2.0 compatibility mode and `IR -> OpenQASM` pretty-printing (planned v0.2)
@@ -58,10 +62,8 @@ mis-compiled:
 No handler exists; the parser reports a syntax error (`E001`). These are the
 grammar rules with no rustsetta counterpart (see `docs/grammar_coverage.md`):
 
-`array` types (`array[T, n]`, `readonly`/`mutable`, `#dim=`), `complex`, casts
-(`int(x)`), `durationof`, `stretch`, `#pragma`, annotations,
-`output`, `extern`, `return`/`end`, `cal` blocks,
-`defcalgrammar`, OpenQASM 2.0 `qreg`/`creg`.
+`array` types (`array[T, n]`, `readonly`/`mutable`, `#dim=`), `durationof`, `stretch`,
+`extern`, `return`, `cal` blocks, `defcalgrammar`.
 
 ## Known divergences from the spec
 
@@ -118,8 +120,8 @@ moment. Verified unitarily exact against `p(γ)⊗I · ctrl@U(θ,φ,λ)` in
 
 | Status | Count | Examples |
 |---|---|---|
-| `compiles` | 5 | `inverseqft2`, `qft`, `qpt`, `rb`, `teleport` |
-| `deferred` | 14 | use `def`/`extern`/`while`/arrays/`stretch`/`box`/`nop`/`#pragma`/annotations |
+| `compiles` | 6 | `inverseqft1`, `inverseqft2`, `qft`, `qpt`, `rb`, `teleport` |
+| `deferred` | 13 | use `def`/`extern`/`while`/arrays/`stretch`/`box` |
 | `error` | 2 | `alignment` (uses `stretch`), `cphase` (redefines `cphase` with a different signature) |
 
 **Upstream example defect — `cphase.qasm`.** The vendored `cphase.qasm` example fails

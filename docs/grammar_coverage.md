@@ -15,15 +15,15 @@ Status legend: `supported` = parses and lowers to an IR node the emitters consum
 | `statementOrScope` | supported | `rustsetta-syntax/src/parser.rs:parse_block_or_single_stmt` |
 | `calibrationGrammarStatement` | not-implemented | `no defcalgrammar handler (E001)` |
 | `includeStatement` | supported | `rustsetta-syntax/src/parser.rs:parse_include` |
-| `breakStatement` | deferred-with-diagnostic | `rustsetta-syntax/src/parser.rs:parse_stmt (Break -> Unsupported)` |
-| `continueStatement` | deferred-with-diagnostic | `rustsetta-syntax/src/parser.rs:parse_stmt (Continue -> Unsupported)` |
+| `breakStatement` | deferred-with-diagnostic | `rustsetta-syntax/src/parser.rs:parse_stmt (Break -> Stmt::Break)` |
+| `continueStatement` | deferred-with-diagnostic | `rustsetta-syntax/src/parser.rs:parse_stmt (Continue -> Stmt::Continue)` |
 | `endStatement` | ir-supported | `rustsetta-syntax/src/parser.rs:parse_stmt (End -> End)` |
 | `forStatement` | supported | `rustsetta-syntax/src/parser.rs:parse_for_stmt` |
 | `ifStatement` | supported | `rustsetta-syntax/src/parser.rs:parse_if_stmt` |
 | `returnStatement` | deferred-with-diagnostic | `rustsetta-syntax/src/parser.rs:parse_stmt (Def -> Unsupported)` |
-| `whileStatement` | deferred-with-diagnostic | `rustsetta-syntax/src/parser.rs:parse_stmt (While -> Unsupported)` |
-| `switchStatement` | deferred-with-diagnostic | `rustsetta-syntax/src/parser.rs:parse_stmt (Switch -> Unsupported)` |
-| `switchCaseItem` | deferred-with-diagnostic | `rustsetta-syntax/src/parser.rs:parse_stmt (Switch -> Unsupported)` |
+| `whileStatement` | ir-supported | `rustsetta-syntax/src/parser.rs:parse_while_stmt` |
+| `switchStatement` | ir-supported | `rustsetta-syntax/src/parser.rs:parse_switch_stmt` |
+| `switchCaseItem` | ir-supported | `rustsetta-syntax/src/parser.rs:parse_switch_stmt` |
 | `barrierStatement` | supported | `rustsetta-syntax/src/parser.rs:parse_barrier_stmt` |
 | `boxStatement` | ir-supported | `rustsetta-syntax/src/parser.rs:parse_stmt (Box -> Box)` |
 | `delayStatement` | supported | `rustsetta-syntax/src/parser.rs:parse_delay_stmt` |
@@ -79,7 +79,7 @@ Status legend: `supported` = parses and lowers to an IR node the emitters consum
 
 - **42/68** rules supported
 - **0/68** rules partially supported
-- **7/68** rules ir-supported
-- **10/68** rules deferred with an explicit diagnostic
+- **10/68** rules ir-supported
+- **7/68** rules deferred with an explicit diagnostic
 - **9/68** rules not implemented
 

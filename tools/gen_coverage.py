@@ -68,11 +68,11 @@ RULE_MAP: dict[str, tuple[str, str]] = {
     # --- control flow ---
     "ifStatement": ("supported", "rustsetta-syntax/src/parser.rs:parse_if_stmt"),
     "forStatement": ("supported", "rustsetta-syntax/src/parser.rs:parse_for_stmt"),
-    "whileStatement": ("deferred", "rustsetta-syntax/src/parser.rs:parse_stmt (While -> Unsupported)"),
-    "switchStatement": ("deferred", "rustsetta-syntax/src/parser.rs:parse_stmt (Switch -> Unsupported)"),
-    "switchCaseItem": ("deferred", "rustsetta-syntax/src/parser.rs:parse_stmt (Switch -> Unsupported)"),
-    "breakStatement": ("deferred", "rustsetta-syntax/src/parser.rs:parse_stmt (Break -> Unsupported)"),
-    "continueStatement": ("deferred", "rustsetta-syntax/src/parser.rs:parse_stmt (Continue -> Unsupported)"),
+    "whileStatement": ("ir-supported", "rustsetta-syntax/src/parser.rs:parse_while_stmt"),
+    "switchStatement": ("ir-supported", "rustsetta-syntax/src/parser.rs:parse_switch_stmt"),
+    "switchCaseItem": ("ir-supported", "rustsetta-syntax/src/parser.rs:parse_switch_stmt"),
+    "breakStatement": ("deferred", "rustsetta-syntax/src/parser.rs:parse_stmt (Break -> Stmt::Break)"),
+    "continueStatement": ("deferred", "rustsetta-syntax/src/parser.rs:parse_stmt (Continue -> Stmt::Continue)"),
     "returnStatement": ("deferred", "rustsetta-syntax/src/parser.rs:parse_stmt (Def -> Unsupported)"),
     "endStatement": ("ir-supported", "rustsetta-syntax/src/parser.rs:parse_stmt (End -> End)"),
     # --- subroutines / extern ---
