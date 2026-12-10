@@ -303,9 +303,9 @@ impl Parser {
             TokenKind::Output => self.parse_output_decl(),
             TokenKind::Qreg => self.parse_qreg_decl(),
             TokenKind::Creg => self.parse_creg_decl(),
-            TokenKind::While | TokenKind::Switch | TokenKind::Def => {
-                self.parse_unsupported_construct()
-            }
+            TokenKind::While => self.parse_while_stmt(),
+            TokenKind::Switch => self.parse_switch_stmt(),
+            TokenKind::Def => self.parse_unsupported_construct(),
             TokenKind::Ident(_) => {
                 if self.looks_like_assignment() {
                     self.parse_assign_stmt()
@@ -314,7 +314,7 @@ impl Parser {
                 }
             }
             _ => {
-                let tok = self.peek().clone();
+                let tok = self.bump();
                 self.errors.push(SyntaxError {
                     message: format!(
                         "unexpected token {} at start of statement",
@@ -943,6 +943,92 @@ impl Parser {
             iterable,
             body,
             span: kw.span.merge(end_span),
+        })
+    }
+
+    fn parse_while_stmt(&mut self) -> Result<Stmt, ()> {
+        let kw = self.bump(); // while
+        self.expect(&TokenKind::LParen)?;
+        let condition = self.parse_expr()?;
+        self.expect(&TokenKind::RParen)?;
+        let (body, end_span) = self.parse_block_or_single_stmt()?;
+        Ok(Stmt::While {
+            condition,
+            body,
+            span: kw.span.merge(end_span),
+        })
+    }
+
+    fn parse_switch_stmt(&mut self) -> Result<Stmt, ()> {
+        let kw = self.bump(); // switch
+        self.expect(&TokenKind::LParen)?;
+        let selector = self.parse_expr()?;
+        self.expect(&TokenKind::RParen)?;
+        self.expect(&TokenKind::LBrace)?;
+
+        let mut cases: Vec<SwitchCaseStmt> = Vec::new();
+        let mut default: Option<Vec<Stmt>> = None;
+
+        while !self.at_eof() && !matches!(self.peek_kind(), TokenKind::RBrace) {
+            match self.peek_kind().clone() {
+                TokenKind::Case => {
+                    let case_kw = self.bump();
+                    let mut values = Vec::new();
+                    loop {
+                        values.push(self.parse_expr()?);
+                        if self.eat(&TokenKind::Comma).is_none() {
+                            break;
+                        }
+                        // optional trailing comma before the braced scope
+                        if matches!(self.peek_kind(), TokenKind::LBrace) {
+                            break;
+                        }
+                    }
+                    let (body, end_span) = self.parse_braced_block()?;
+                    cases.push(SwitchCaseStmt {
+                        values,
+                        body,
+                        span: case_kw.span.merge(end_span),
+                    });
+                }
+                TokenKind::Default => {
+                    let def_kw = self.bump();
+                    // Parse the scope first so error recovery always makes forward
+                    // progress; a duplicate `default` is reported without leaving the
+                    // stray scope unconsumed (which would strand the parser at the
+                    // switch's closing `}` and loop forever).
+                    let (body, _) = self.parse_braced_block()?;
+                    if default.is_some() {
+                        self.errors.push(SyntaxError {
+                            message: "duplicate 'default' branch in 'switch' statement".into(),
+                            span: def_kw.span,
+                            hint: None,
+                        });
+                        return Err(());
+                    }
+                    default = Some(body);
+                }
+                _ => {
+                    let tok = self.peek().clone();
+                    self.errors.push(SyntaxError {
+                        message: format!(
+                            "expected 'case' or 'default' in 'switch' body, found {}",
+                            tok.kind.description()
+                        ),
+                        span: tok.span,
+                        hint: None,
+                    });
+                    return Err(());
+                }
+            }
+        }
+
+        let rbrace = self.expect(&TokenKind::RBrace)?;
+        Ok(Stmt::Switch {
+            selector,
+            cases,
+            default,
+            span: kw.span.merge(rbrace.span),
         })
     }
 

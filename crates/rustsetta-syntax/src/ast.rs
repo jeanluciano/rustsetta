@@ -141,6 +141,17 @@ pub enum Stmt {
         body: Vec<Stmt>,
         span: SourceSpan,
     },
+    While {
+        condition: Expr,
+        body: Vec<Stmt>,
+        span: SourceSpan,
+    },
+    Switch {
+        selector: Expr,
+        cases: Vec<SwitchCaseStmt>,
+        default: Option<Vec<Stmt>>,
+        span: SourceSpan,
+    },
     End {
         span: SourceSpan,
     },
@@ -189,6 +200,8 @@ impl Stmt {
             | Self::Delay { span, .. }
             | Self::If { span, .. }
             | Self::For { span, .. }
+            | Self::While { span, .. }
+            | Self::Switch { span, .. }
             | Self::End { span, .. }
             | Self::Nop { span, .. }
             | Self::Box { span, .. }
@@ -268,6 +281,13 @@ pub enum ForIterable {
     Range(RangeExpr),
     Set(Vec<Expr>),
     Expr(Expr),
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SwitchCaseStmt {
+    pub values: Vec<Expr>,
+    pub body: Vec<Stmt>,
+    pub span: SourceSpan,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

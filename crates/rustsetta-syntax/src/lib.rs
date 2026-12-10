@@ -184,4 +184,71 @@ mod tests {
                 if ty.scalar == ast::ScalarType::Angle
         )));
     }
+
+    #[test]
+    fn parses_while_with_braced_and_single_stmt_body() {
+        let braced = r#"
+            OPENQASM 3.0;
+            qubit[1] q;
+            bit c;
+            c = measure q[0];
+            while (c == 0) { h q[0]; c = measure q[0]; }
+        "#;
+        let parsed = parse_qasm3_source(braced);
+        assert!(parsed.errors.is_empty(), "unexpected errors: {:?}", parsed.errors);
+        assert!(parsed.program.stmts.iter().any(|s| matches!(s, ast::Stmt::While { .. })));
+
+        let single = r#"
+            OPENQASM 3.0;
+            qubit[1] q;
+            bit c;
+            c = measure q[0];
+            while (c) h q[0];
+        "#;
+        let parsed = parse_qasm3_source(single);
+        assert!(parsed.errors.is_empty(), "unexpected errors: {:?}", parsed.errors);
+        assert!(parsed.program.stmts.iter().any(|s| matches!(s, ast::Stmt::While { .. })));
+    }
+
+    #[test]
+    fn parses_switch_with_multi_value_case_and_default() {
+        let src = r#"
+            OPENQASM 3.0;
+            qubit[2] q;
+            bit[2] c;
+            c = measure q;
+            switch (int(c)) {
+                case 0 { x q[0]; }
+                case 1, 2 { y q[1]; }
+                default { z q; }
+            }
+        "#;
+        let parsed = parse_qasm3_source(src);
+        assert!(parsed.errors.is_empty(), "unexpected errors: {:?}", parsed.errors);
+        let switch = parsed.program.stmts.iter().find_map(|s| match s {
+            ast::Stmt::Switch { cases, default, .. } => Some((cases, default)),
+            _ => None,
+        });
+        let (cases, default) = switch.expect("expected a Switch statement");
+        assert_eq!(cases.len(), 2);
+        assert_eq!(cases[1].values.len(), 2, "case 1, 2 should have two values");
+        assert!(default.is_some(), "switch should have a default branch");
+    }
+
+    #[test]
+    fn rejects_duplicate_default_in_switch() {
+        let src = r#"
+            OPENQASM 3.0;
+            qubit[2] q;
+            bit[2] c;
+            c = measure q;
+            switch (int(c)) {
+                case 0 { x q[0]; }
+                default { y q[0]; }
+                default { z q[1]; }
+            }
+        "#;
+        let parsed = parse_qasm3_source(src);
+        assert!(!parsed.errors.is_empty(), "duplicate default should be a syntax error");
+    }
 }
