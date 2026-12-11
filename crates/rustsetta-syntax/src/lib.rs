@@ -251,4 +251,24 @@ mod tests {
         let parsed = parse_qasm3_source(src);
         assert!(!parsed.errors.is_empty(), "duplicate default should be a syntax error");
     }
+
+    #[test]
+    fn rejects_case_after_default_in_switch() {
+        let src = r#"
+            OPENQASM 3.0;
+            qubit[2] q;
+            bit[2] c;
+            c = measure q;
+            switch (int(c)) {
+                default { y q[0]; }
+                case 0 { x q[0]; }
+            }
+        "#;
+        let parsed = parse_qasm3_source(src);
+        assert!(
+            parsed.errors.iter().any(|e| e.message.contains("'case' statement after 'default'")),
+            "case after default should be rejected, got: {:?}",
+            parsed.errors
+        );
+    }
 }

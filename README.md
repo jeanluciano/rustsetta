@@ -121,11 +121,19 @@ The `%%qasm3` cell magic lints the cell and renders the circuit with the chosen 
 | **Control flow** | compile-time `for <type> i in [a:b]` / `[a:s:b]` / `{...}`, real-time `if (cond) { ... } else { ... }`, `end;`, `nop`, `box { ... }`, `output <type> <name>;`, `#pragma`/`@annotation` directives, `qreg`/`creg` desugaring, `defcal` stubs |
 | **Classical runtime** | bit-target const assignment `c[i] = 1;`, measured-bit reads in `if` conditions (`ClbitRead`/`ClbitSliceRead`), `IntCmp` relational conditions, `And`/`Or`/`Not` condition trees |
 
+`while` and `switch` are *grammar-`ir-supported`*: they parse and lower to IR
+(`Instruction::While` / `Instruction::Switch`), but every emitter rejects them (see
+Deferred below). They are therefore listed under Deferred, not here.
+
 ### Deferred (explicit diagnostics)
 
-- Runtime-dependent `while` loops and measurement-bounded `for` loops
-- `switch` / `case` and classical `def` subroutines with quantum arguments
-- `break`/`continue` statements (recognized, deferred with `E006` outside a loop; in-loop deferral lands Phase 3)
+- Runtime-dependent `while` loops and measurement-bounded `for` loops are *parsed and
+  lowered to IR* (`Instruction::While`/`Instruction::Switch`), but the Cirq, Stim, and
+  Qiskit emitters reject them with a named error (dynamic classical control flow needs
+  runtime evaluation; lands in a later phase). Measurement-bounded `for` range bounds
+  report a dedicated `E006`.
+- `break`/`continue` statements (recognized; `E006` outside a loop, and inside a loop
+  they report `E006` "not representable in the current IR" — they stay deferred)
 - `nop`/`box`/`end`/`output`/`defcalgrammar`/`cal`/pulsedecal IR nodes (lower to IR, but the Cirq and Stim emitters reject them with `UnsupportedConstruct`; they are grammar-`ir-supported`, not syntax-deferred)
 - Arbitrary runtime classical bit arithmetic
 - Full OpenPulse `cal` / `defcalgrammar` waveform lowering (captured as opaque `DefcalStub`)

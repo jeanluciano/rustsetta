@@ -968,11 +968,24 @@ impl Parser {
 
         let mut cases: Vec<SwitchCaseStmt> = Vec::new();
         let mut default: Option<Vec<Stmt>> = None;
+        let mut saw_default = false;
 
         while !self.at_eof() && !matches!(self.peek_kind(), TokenKind::RBrace) {
             match self.peek_kind().clone() {
                 TokenKind::Case => {
                     let case_kw = self.bump();
+                    if saw_default {
+                        // Parse the scope first so error recovery always makes forward
+                        // progress; reporting without consuming the stray scope would
+                        // strand the parser at the switch's closing `}`.
+                        let _ = self.parse_braced_block();
+                        self.errors.push(SyntaxError {
+                            message: "'case' statement after 'default'".into(),
+                            span: case_kw.span,
+                            hint: None,
+                        });
+                        return Err(());
+                    }
                     let mut values = Vec::new();
                     loop {
                         values.push(self.parse_expr()?);
@@ -1007,6 +1020,7 @@ impl Parser {
                         return Err(());
                     }
                     default = Some(body);
+                    saw_default = true;
                 }
                 _ => {
                     let tok = self.peek().clone();

@@ -680,10 +680,14 @@ impl<'a> Lowerer<'a> {
                 let mut lowered = Vec::new();
                 let saved_depth = self.loop_depth;
                 self.loop_depth += 1;
-                for s in body {
-                    self.lower_stmt(s, &mut lowered)?;
-                }
+                let lower_res = (|| {
+                    for s in body {
+                        self.lower_stmt(s, &mut lowered)?;
+                    }
+                    Ok(())
+                })();
                 self.loop_depth = saved_depth;
+                lower_res?;
                 self.push_instr(
                     out,
                     Instruction::While {
@@ -726,31 +730,35 @@ impl<'a> Lowerer<'a> {
                 let saved_depth = self.loop_depth;
                 self.loop_depth += 1;
 
-                let mut lowered_cases = Vec::new();
-                for case in cases {
-                    let mut values = Vec::new();
-                    for v in &case.values {
-                        values.push(self.eval_const_val(v)?);
+                let lower_res = (|| {
+                    let mut lowered_cases = Vec::new();
+                    for case in cases {
+                        let mut values = Vec::new();
+                        for v in &case.values {
+                            values.push(self.eval_const_val(v)?);
+                        }
+                        let mut body = Vec::new();
+                        for s in &case.body {
+                            self.lower_stmt(s, &mut body)?;
+                        }
+                        lowered_cases.push(SwitchCase {
+                            values,
+                            body,
+                            span: case.span,
+                        });
                     }
-                    let mut body = Vec::new();
-                    for s in &case.body {
-                        self.lower_stmt(s, &mut body)?;
+                    let mut lowered_default = None;
+                    if let Some(db) = default {
+                        let mut body = Vec::new();
+                        for s in db {
+                            self.lower_stmt(s, &mut body)?;
+                        }
+                        lowered_default = Some(body);
                     }
-                    lowered_cases.push(SwitchCase {
-                        values,
-                        body,
-                        span: case.span,
-                    });
-                }
-                let mut lowered_default = None;
-                if let Some(db) = default {
-                    let mut body = Vec::new();
-                    for s in db {
-                        self.lower_stmt(s, &mut body)?;
-                    }
-                    lowered_default = Some(body);
-                }
+                    Ok((lowered_cases, lowered_default))
+                })();
                 self.loop_depth = saved_depth;
+                let (lowered_cases, lowered_default) = lower_res?;
 
                 self.push_instr(
                     out,
@@ -1046,18 +1054,22 @@ impl<'a> Lowerer<'a> {
 
         let saved_depth = self.loop_depth;
         self.loop_depth += 1;
-        for val in values {
-            let f = val.as_f64();
-            self.const_env.insert(var_name.name.clone(), val);
-            if let Some(f) = f {
-                self.param_env
-                    .insert(var_name.name.clone(), ParamExpr::Const(f));
+        let lower_res = (|| {
+            for val in values {
+                let f = val.as_f64();
+                self.const_env.insert(var_name.name.clone(), val);
+                if let Some(f) = f {
+                    self.param_env
+                        .insert(var_name.name.clone(), ParamExpr::Const(f));
+                }
+                for s in body {
+                    self.lower_stmt(s, out)?;
+                }
             }
-            for s in body {
-                self.lower_stmt(s, out)?;
-            }
-        }
+            Ok(())
+        })();
         self.loop_depth = saved_depth;
+        lower_res?;
 
         match prev_const {
             Some(old) => {
@@ -1078,6 +1090,23 @@ impl<'a> Lowerer<'a> {
         Ok(())
     }
 
+    /// True if `expr` references any classical bit declared in `clbit_env` (a
+    /// measurement target or classical register), so it cannot fold to a
+    /// compile-time constant. Walks Ident/Index/Cast/Unary/Binary; anything else
+    /// (literals, calls) is treated as constant.
+    fn expr_references_clbit(&self, expr: &Expr) -> bool {
+        match expr {
+            Expr::Ident(id) => self.clbit_env.contains_key(&id.name),
+            Expr::Index { target, .. } => self.expr_references_clbit(target),
+            Expr::Cast { operand, .. } => self.expr_references_clbit(operand),
+            Expr::Unary { operand, .. } => self.expr_references_clbit(operand),
+            Expr::Binary { lhs, rhs, .. } => {
+                self.expr_references_clbit(lhs) || self.expr_references_clbit(rhs)
+            }
+            _ => false,
+        }
+    }
+
     fn eval_for_iterable(
         &self,
         iterable: &ForIterable,
@@ -1085,10 +1114,19 @@ impl<'a> Lowerer<'a> {
     ) -> Result<Vec<ConstVal>, Diagnostic> {
         match iterable {
             ForIterable::Range(range) => {
-                // A range bound fed by a measurement (`ClbitRead`/`ClbitSliceRead`)
-                // cannot be folded at compile time; report the specific diagnostic
-                // rather than the generic "unbound constant identifier" E004.
+                // A range bound fed by a measurement (a clbit read, directly or
+                // nested inside an expression like `int(c) + 1`) cannot be folded
+                // at compile time; report the specific diagnostic rather than a
+                // generic "unbound constant identifier" / "mismatched operand types".
                 let check_bound = |this: &Self, e: &Expr| -> Result<(), Diagnostic> {
+                    if this.expr_references_clbit(e) {
+                        return Err(this.err(
+                            "E006",
+                            "measurement-bounded for loops require runtime classical evaluation",
+                            range.span,
+                            None,
+                        ));
+                    }
                     match this.eval_runtime_value(e) {
                         Ok(ConstVal::ClbitRead(_)) | Ok(ConstVal::ClbitSliceRead { .. }) => {
                             Err(this.err(
@@ -1492,6 +1530,7 @@ impl<'a> Lowerer<'a> {
         let saved_consts = std::mem::take(&mut self.const_env);
         let saved_gphase = self.global_phase.clone();
         let saved_in_gate = self.in_gate_body;
+        let saved_loop_depth = self.loop_depth;
         self.qubit_env = HashMap::new();
         self.param_env = HashMap::new();
         self.const_env = HashMap::new();
@@ -1508,6 +1547,7 @@ impl<'a> Lowerer<'a> {
         }
         self.global_phase = ParamExpr::zero();
         self.in_gate_body = true;
+        self.loop_depth = 0;
 
         let mut body_instrs = Vec::new();
         let lower_res = (|| {
@@ -1527,6 +1567,7 @@ impl<'a> Lowerer<'a> {
         self.const_env = saved_consts;
         self.global_phase = saved_gphase;
         self.in_gate_body = saved_in_gate;
+        self.loop_depth = saved_loop_depth;
 
         lower_res?;
 
