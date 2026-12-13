@@ -5,7 +5,7 @@
   },
   "alignment.qasm": {
     "reference_parses": true,
-    "rustsetta": "error"
+    "rustsetta": "compiles"
   },
   "arrays.qasm": {
     "reference_parses": true,
@@ -17,7 +17,7 @@
   },
   "dd.qasm": {
     "reference_parses": true,
-    "rustsetta": "deferred"
+    "rustsetta": "error"
   },
   "defcal.qasm": {
     "reference_parses": true,

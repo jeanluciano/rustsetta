@@ -271,6 +271,7 @@ impl Parser {
             | TokenKind::Angle
             | TokenKind::Bool
             | TokenKind::DurationKw
+            | TokenKind::Stretch
             | TokenKind::Complex => self.parse_classical_decl(false),
             TokenKind::Array | TokenKind::Readonly | TokenKind::Mutable => self.parse_array_decl(),
             TokenKind::Input => self.parse_input_decl(),
@@ -414,6 +415,7 @@ impl Parser {
             TokenKind::Angle => ScalarType::Angle,
             TokenKind::Bool => ScalarType::Bool,
             TokenKind::DurationKw => ScalarType::Duration,
+            TokenKind::Stretch => ScalarType::Stretch,
             TokenKind::Complex => ScalarType::Complex,
             _ => {
                 self.errors.push(SyntaxError {
@@ -1209,6 +1211,7 @@ impl Parser {
             | TokenKind::Bool
             | TokenKind::Angle
             | TokenKind::DurationKw
+            | TokenKind::Stretch
             | TokenKind::Complex => DefParameterType::Scalar(self.parse_type_spec()?),
             TokenKind::Creg | TokenKind::Qreg => {
                 // `(CREG | QREG) Identifier designator?`: the register name is the
@@ -1314,6 +1317,7 @@ impl Parser {
             | TokenKind::Angle
             | TokenKind::Bool
             | TokenKind::DurationKw
+            | TokenKind::Stretch
             | TokenKind::Complex => {
                 let ty = self.parse_type_spec()?;
                 // Leniency: the vendored grammar has no param name for extern args,
@@ -1753,6 +1757,16 @@ impl Parser {
                 Ok(inner)
             }
             TokenKind::LBrace => self.parse_array_literal(),
+            TokenKind::DurationOf => {
+                let kw = self.bump();
+                self.expect(&TokenKind::LParen)?;
+                let (body, _) = self.parse_braced_block()?;
+                let rparen = self.expect(&TokenKind::RParen)?;
+                Ok(Expr::DurationOf {
+                    body,
+                    span: kw.span.merge(rparen.span),
+                })
+            }
             TokenKind::Ident(name) => {
                 self.bump();
                 let ident = Ident {
@@ -1819,6 +1833,7 @@ impl Parser {
             | TokenKind::Bool
             | TokenKind::Bit
             | TokenKind::DurationKw
+            | TokenKind::Stretch
             | TokenKind::Complex => {
                 let ty = self.parse_type_spec()?; // consumes the optional [designator]
                 self.expect(&TokenKind::LParen)?;

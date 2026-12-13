@@ -712,6 +712,8 @@ impl<'a> Lowerer<'a> {
                         if let Some(f) = f {
                             self.param_env
                                 .insert(target.name.name.clone(), ParamExpr::Const(f));
+                        } else {
+                            self.param_env.remove(&target.name.name);
                         }
                         Ok(())
                     }
@@ -1299,6 +1301,14 @@ impl<'a> Lowerer<'a> {
                 Ok(())
             }
             _ => {
+                if is_const && ty.scalar == ScalarType::Stretch {
+                    return Err(self.err(
+                        "E004",
+                        format!("'stretch' variable '{}' cannot be declared 'const'", name.name),
+                        span,
+                        None,
+                    ));
+                }
                 if let Some(init_val) = init {
                     match init_val {
                         ClassicalInit::Expr(expr) => {
@@ -1326,22 +1336,61 @@ impl<'a> Lowerer<'a> {
                                         ScalarType::Bool => ConstVal::Bool(false),
                                         ScalarType::Bit => ConstVal::Bit(false),
                                         ScalarType::Int | ScalarType::Uint | ScalarType::Float
-                                        | ScalarType::Angle | ScalarType::Duration => {
-                                            ConstVal::Int(0)
+                                        | ScalarType::Angle => ConstVal::Int(0),
+                                        ScalarType::Duration => ConstVal::Duration(ParamExpr::zero()),
+                                        ScalarType::Stretch => {
+                                            ConstVal::Stretch(ParamExpr::Symbol(name.name.clone()))
                                         }
                                         ScalarType::Complex => ConstVal::Float(0.0),
                                         ScalarType::Qubit => ConstVal::Int(0),
                                     };
                                     self.const_env.insert(name.name.clone(), default);
+                                    self.param_env.remove(&name.name);
                                     return Ok(());
                                 }
                             }
-                            let val = self.eval_const_val(expr)?;
+                            let raw_val = self.eval_const_val(expr)?;
+                            let val = match ty.scalar {
+                                ScalarType::Stretch => match raw_val {
+                                    ConstVal::Stretch(_) => raw_val,
+                                    other => {
+                                        return Err(self.err(
+                                            "E004",
+                                            format!(
+                                                "cannot initialize 'stretch' variable '{}' with a {} value",
+                                                name.name,
+                                                const_variant_name(&other)
+                                            ),
+                                            span,
+                                            None,
+                                        ));
+                                    }
+                                },
+                                ScalarType::Duration => match raw_val {
+                                    ConstVal::Duration(_) => raw_val,
+                                    ConstVal::Stretch(p) => ConstVal::Duration(p),
+                                    other => {
+                                        return Err(self.err(
+                                            "E004",
+                                            format!(
+                                                "cannot initialize 'duration' variable '{}' with a {} value",
+                                                name.name,
+                                                const_variant_name(&other)
+                                            ),
+                                            span,
+                                            None,
+                                        ));
+                                    }
+                                },
+                                _ => raw_val,
+                            };
                             let f = val.as_f64();
                             self.const_env.insert(name.name.clone(), val);
                             if let Some(f) = f {
                                 self.param_env
                                     .insert(name.name.clone(), ParamExpr::Const(f));
+                            } else {
+                                self.param_env.remove(&name.name);
                             }
                             Ok(())
                         }
@@ -1362,12 +1411,17 @@ impl<'a> Lowerer<'a> {
                 } else {
                     // Uninitialized non-const scalar: bind a default so later reads
                     // (e.g. `while(~success)` in msd.qasm) resolve. OpenQASM 3 leaves
-                    // the value undefined; rustsetta picks the type's zero value.
+                    // the value undefined; rustsetta picks the type's zero value (or an
+                    // opaque symbolic `ParamExpr::Symbol` for `stretch`).
                     let default = match ty.scalar {
                         ScalarType::Bool => ConstVal::Bool(false),
                         ScalarType::Bit => ConstVal::Bit(false),
                         ScalarType::Int | ScalarType::Uint | ScalarType::Float
-                        | ScalarType::Angle | ScalarType::Duration => ConstVal::Int(0),
+                        | ScalarType::Angle => ConstVal::Int(0),
+                        ScalarType::Duration => ConstVal::Duration(ParamExpr::zero()),
+                        ScalarType::Stretch => {
+                            ConstVal::Stretch(ParamExpr::Symbol(name.name.clone()))
+                        }
                         ScalarType::Complex => ConstVal::Float(0.0),
                         ScalarType::Qubit => {
                             return Err(self.err(
@@ -1379,6 +1433,7 @@ impl<'a> Lowerer<'a> {
                         }
                     };
                     self.const_env.insert(name.name.clone(), default);
+                    self.param_env.remove(&name.name);
                     Ok(())
                 }
             }
@@ -1521,6 +1576,12 @@ impl<'a> Lowerer<'a> {
             }
             ScalarType::Complex => Ok(ConstVal::Complex(0.0, 0.0)),
             ScalarType::Duration => Ok(ConstVal::Duration(ParamExpr::zero())),
+            ScalarType::Stretch => Err(self.err(
+                "E004",
+                "array element type cannot be 'stretch'",
+                ty.span,
+                None,
+            )),
             ScalarType::Qubit => Err(self.err(
                 "E004",
                 "array element type cannot be 'qubit'",
@@ -1565,7 +1626,7 @@ impl<'a> Lowerer<'a> {
                     | ConstVal::Uint(_)
             ),
             ScalarType::Duration => matches!(val, ConstVal::Duration(_)),
-            ScalarType::Qubit => false,
+            ScalarType::Stretch | ScalarType::Qubit => false,
         };
         if !ok {
             return Err(self.err(
@@ -3545,7 +3606,7 @@ impl<'a> Lowerer<'a> {
             ScalarType::Bool => Some(ScalarCastTarget::Bool),
             ScalarType::Bit => Some(ScalarCastTarget::Bit),
             ScalarType::Complex => Some(ScalarCastTarget::Complex),
-            ScalarType::Duration | ScalarType::Qubit => None,
+            ScalarType::Duration | ScalarType::Stretch | ScalarType::Qubit => None,
         }
     }
 
@@ -3582,6 +3643,16 @@ impl<'a> Lowerer<'a> {
             Expr::IntLit { value, .. } => Ok(ConstVal::Int(*value)),
             Expr::FloatLit { value, .. } => Ok(ConstVal::Float(*value)),
             Expr::BoolLit { value, .. } => Ok(ConstVal::Bool(*value)),
+            Expr::DurationLit { value, unit, span } => match si_unit_to_ns((*unit).into()) {
+                Some(mult) => Ok(ConstVal::Duration(ParamExpr::Const(*value * mult))),
+                None => Err(self.err(
+                    "E006",
+                    "hardware-dependent 'dt' duration cannot be evaluated as a compile-time SI duration",
+                    *span,
+                    None,
+                )),
+            },
+            Expr::DurationOf { body, span } => self.eval_duration_of(body, *span),
             Expr::Ident(id) => {
                 if let Some(val) = self.const_env.get(&id.name) {
                     return Ok(val.clone());
@@ -3644,6 +3715,8 @@ impl<'a> Lowerer<'a> {
                     (UnaryOp::Pos, x) => Ok(x),
                     (UnaryOp::Neg, ConstVal::Int(i)) => Ok(ConstVal::Int(-i)),
                     (UnaryOp::Neg, ConstVal::Float(f)) => Ok(ConstVal::Float(-f)),
+                    (UnaryOp::Neg, ConstVal::Duration(p)) => Ok(ConstVal::Duration(p.negate())),
+                    (UnaryOp::Neg, ConstVal::Stretch(p)) => Ok(ConstVal::Stretch(p.negate())),
                     (UnaryOp::LogNot, ConstVal::Bool(b)) => Ok(ConstVal::Bool(!b)),
                     (UnaryOp::BitNot, ConstVal::Int(i)) => Ok(ConstVal::Int(!i)),
                     _ => Err(self.err(
@@ -3750,6 +3823,142 @@ impl<'a> Lowerer<'a> {
                         BinaryOp::Ne => Ok(ConstVal::Bool(a != b)),
                         _ => Err(self.err("E004", "invalid boolean binary operator", *span, None)),
                     },
+                    (ConstVal::Stretch(a), ConstVal::Stretch(b)) => match op {
+                        BinaryOp::Add => Ok(ConstVal::Stretch(
+                            ParamExpr::Add(Box::new(a), Box::new(b)).simplify(),
+                        )),
+                        BinaryOp::Sub => Ok(ConstVal::Stretch(
+                            ParamExpr::Sub(Box::new(a), Box::new(b)).simplify(),
+                        )),
+                        _ => Err(self.err(
+                            "E006",
+                            format!("unsupported non-linear stretch operation {op:?} (only addition, subtraction, and scalar scaling are supported)"),
+                            *span,
+                            None,
+                        )),
+                    },
+                    (ConstVal::Stretch(s), rhs) if rhs.as_f64().is_some() => {
+                        let k = rhs.as_f64().unwrap();
+                        match op {
+                            BinaryOp::Mul => Ok(ConstVal::Stretch(
+                                ParamExpr::Mul(Box::new(s), Box::new(ParamExpr::Const(k))).simplify(),
+                            )),
+                            BinaryOp::Div => {
+                                if k == 0.0 {
+                                    Err(self.err("E006", "division by zero in stretch expression", *span, None))
+                                } else {
+                                    Ok(ConstVal::Stretch(
+                                        ParamExpr::Div(Box::new(s), Box::new(ParamExpr::Const(k))).simplify(),
+                                    ))
+                                }
+                            }
+                            _ => Err(self.err(
+                                "E006",
+                                format!("unsupported stretch operation {op:?} with scalar operand"),
+                                *span,
+                                None,
+                            )),
+                        }
+                    }
+                    (lhs, ConstVal::Stretch(s)) if lhs.as_f64().is_some() => {
+                        let k = lhs.as_f64().unwrap();
+                        match op {
+                            BinaryOp::Mul => Ok(ConstVal::Stretch(
+                                ParamExpr::Mul(Box::new(ParamExpr::Const(k)), Box::new(s)).simplify(),
+                            )),
+                            _ => Err(self.err(
+                                "E006",
+                                format!("unsupported non-linear stretch operation {op:?} with scalar operand"),
+                                *span,
+                                None,
+                            )),
+                        }
+                    }
+                    (ConstVal::Duration(a), ConstVal::Duration(b)) => match op {
+                        BinaryOp::Add => Ok(ConstVal::Duration(
+                            ParamExpr::Add(Box::new(a), Box::new(b)).simplify(),
+                        )),
+                        BinaryOp::Sub => Ok(ConstVal::Duration(
+                            ParamExpr::Sub(Box::new(a), Box::new(b)).simplify(),
+                        )),
+                        BinaryOp::Div => match (a.as_const(), b.as_const()) {
+                            (Some(x), Some(y)) => {
+                                if y == 0.0 {
+                                    Err(self.err("E006", "division by zero in duration expression", *span, None))
+                                } else {
+                                    Ok(ConstVal::Float(x / y))
+                                }
+                            }
+                            _ => Err(self.err("E006", "cannot divide symbolic durations", *span, None)),
+                        },
+                        _ => Err(self.err(
+                            "E006",
+                            format!("unsupported duration operation {op:?}"),
+                            *span,
+                            None,
+                        )),
+                    },
+                    (ConstVal::Duration(d), rhs) if rhs.as_f64().is_some() => {
+                        let k = rhs.as_f64().unwrap();
+                        match op {
+                            BinaryOp::Mul => Ok(ConstVal::Duration(
+                                ParamExpr::Mul(Box::new(d), Box::new(ParamExpr::Const(k))).simplify(),
+                            )),
+                            BinaryOp::Div => {
+                                if k == 0.0 {
+                                    Err(self.err("E006", "division by zero in duration expression", *span, None))
+                                } else {
+                                    Ok(ConstVal::Duration(
+                                        ParamExpr::Div(Box::new(d), Box::new(ParamExpr::Const(k))).simplify(),
+                                    ))
+                                }
+                            }
+                            _ => Err(self.err(
+                                "E006",
+                                format!("unsupported duration operation {op:?} with scalar operand"),
+                                *span,
+                                None,
+                            )),
+                        }
+                    }
+                    (lhs, ConstVal::Duration(d)) if lhs.as_f64().is_some() => {
+                        let k = lhs.as_f64().unwrap();
+                        match op {
+                            BinaryOp::Mul => Ok(ConstVal::Duration(
+                                ParamExpr::Mul(Box::new(ParamExpr::Const(k)), Box::new(d)).simplify(),
+                            )),
+                            _ => Err(self.err(
+                                "E006",
+                                format!("unsupported duration operation {op:?} with scalar operand"),
+                                *span,
+                                None,
+                            )),
+                        }
+                    }
+                    (ConstVal::Duration(a), ConstVal::Stretch(b))
+                    | (ConstVal::Stretch(a), ConstVal::Duration(b)) => match op {
+                        BinaryOp::Add => Ok(ConstVal::Duration(
+                            ParamExpr::Add(Box::new(a), Box::new(b)).simplify(),
+                        )),
+                        BinaryOp::Sub => Ok(ConstVal::Duration(
+                            ParamExpr::Sub(Box::new(a), Box::new(b)).simplify(),
+                        )),
+                        _ => Err(self.err(
+                            "E006",
+                            format!("unsupported non-linear duration/stretch operation {op:?}"),
+                            *span,
+                            None,
+                        )),
+                    },
+                    (ConstVal::Stretch(_), _)
+                    | (_, ConstVal::Stretch(_))
+                    | (ConstVal::Duration(_), _)
+                    | (_, ConstVal::Duration(_)) => Err(self.err(
+                        "E006",
+                        format!("unsupported timing binary operation {op:?}"),
+                        *span,
+                        None,
+                    )),
                     _ => Err(self.err(
                         "E004",
                         "mismatched operand types in binary expression",
@@ -3882,6 +4091,15 @@ impl<'a> Lowerer<'a> {
                     // reaches `resolve_classical_condition` for canonicalization.
                     return Ok(val);
                 }
+                match (ty.scalar, &val) {
+                    (ScalarType::Duration, ConstVal::Duration(p) | ConstVal::Stretch(p)) => {
+                        return Ok(ConstVal::Duration(p.clone()));
+                    }
+                    (ScalarType::Stretch, ConstVal::Stretch(p)) => {
+                        return Ok(ConstVal::Stretch(p.clone()));
+                    }
+                    _ => {}
+                }
                 let scalar = val.as_scalar().ok_or_else(|| {
                     self.err(
                         "E006",
@@ -3902,12 +4120,6 @@ impl<'a> Lowerer<'a> {
                     eval_cast(scalar, target).map_err(|e| self.scalar_err_to_diag(e, *span))?;
                 Ok(Self::scalar_to_const(result))
             }
-            other => Err(self.err(
-                "E006",
-                "expression cannot be evaluated as a compile-time constant",
-                other.span(),
-                None,
-            )),
         }
     }
 
@@ -4228,47 +4440,305 @@ impl<'a> Lowerer<'a> {
         Ok(res)
     }
 
+    fn eval_duration_of(
+        &self,
+        body: &[Stmt],
+        span: SourceSpan,
+    ) -> Result<ConstVal, Diagnostic> {
+        let mut scratch_limits = self.limits;
+        scratch_limits.allow_undeclared_gates = true;
+        let mut scratch = Lowerer::new(self.source_map, scratch_limits);
+        scratch.declared_atomic_gates = self.declared_atomic_gates.clone();
+        scratch.user_gates = self.user_gates.clone();
+        scratch.user_defs = self.user_defs.clone();
+        scratch.call_stack = self.call_stack.clone();
+        scratch.num_qubits = self.num_qubits;
+        scratch.qubit_decl_spans = self.qubit_decl_spans.clone();
+        scratch.qubit_env = self.qubit_env.clone();
+        scratch.num_clbits = self.num_clbits;
+        scratch.clbit_env = self.clbit_env.clone();
+        scratch.clbit_const_env = self.clbit_const_env.clone();
+        scratch.const_env = self.const_env.clone();
+        scratch.param_env = self.param_env.clone();
+        scratch.input_names = self.input_names.clone();
+
+        let mut instrs = Vec::new();
+        for stmt in body {
+            scratch.lower_stmt(stmt, &mut instrs)?;
+        }
+
+        let total = self.sum_instruction_delays(&instrs, span)?;
+        Ok(ConstVal::Duration(total.simplify()))
+    }
+
+    fn sum_instruction_delays(
+        &self,
+        instrs: &[Instruction],
+        _fallback_span: SourceSpan,
+    ) -> Result<ParamExpr, Diagnostic> {
+        let mut total = ParamExpr::zero();
+        for instr in instrs {
+            match instr {
+                Instruction::Delay { duration, span, .. } => {
+                    let Some(mult) = si_unit_to_ns(duration.unit) else {
+                        return Err(self.err(
+                            "E006",
+                            "durationof over dt is hardware-dependent",
+                            *span,
+                            None,
+                        ));
+                    };
+                    let term = if (mult - 1.0).abs() < f64::EPSILON {
+                        duration.value.clone()
+                    } else {
+                        ParamExpr::Mul(
+                            Box::new(duration.value.clone()),
+                            Box::new(ParamExpr::Const(mult)),
+                        )
+                        .simplify()
+                    };
+                    total = ParamExpr::Add(Box::new(total), Box::new(term)).simplify();
+                }
+                Instruction::Box { body, span } => {
+                    let sub = self.sum_instruction_delays(body, *span)?;
+                    total = ParamExpr::Add(Box::new(total), Box::new(sub)).simplify();
+                }
+                Instruction::IfElse { span, .. }
+                | Instruction::While { span, .. }
+                | Instruction::Switch { span, .. } => {
+                    return Err(self.err(
+                        "E006",
+                        "durationof over dynamic control flow is not statically determinable",
+                        *span,
+                        None,
+                    ));
+                }
+                _ => {}
+            }
+        }
+        Ok(total)
+    }
+
     fn eval_duration_expr(&self, expr: &Expr) -> Result<Duration, Diagnostic> {
+        Ok(self.eval_duration_inner(expr)?.into_duration())
+    }
+
+    fn eval_duration_inner(&self, expr: &Expr) -> Result<EvalDuration, Diagnostic> {
         match expr {
-            Expr::DurationLit { value, unit, .. } => Ok(Duration {
+            Expr::DurationLit { value, unit, .. } => Ok(EvalDuration::Concrete(Duration {
                 value: ParamExpr::Const(*value),
                 unit: (*unit).into(),
-            }),
-            Expr::Binary {
-                op: op @ (BinaryOp::Mul | BinaryOp::Div),
-                lhs,
-                rhs,
-                span,
-            } => {
-                // Support `2 * 100ns`, `theta * 10dt`, `100ns / 2`
-                if let Ok(dur) = self.eval_duration_expr(lhs) {
-                    let scale = self.eval_param_expr(rhs)?;
-                    let value = match op {
-                        BinaryOp::Mul => ParamExpr::Mul(Box::new(dur.value), Box::new(scale)),
-                        BinaryOp::Div => {
-                            if scale.is_zero() {
-                                return Err(self.err("E006", "division by zero in duration", *span, None));
-                            }
-                            ParamExpr::Div(Box::new(dur.value), Box::new(scale))
-                        }
-                        _ => unreachable!(),
-                    }
-                    .simplify();
-                    Ok(Duration {
-                        value,
-                        unit: dur.unit,
-                    })
-                } else if *op == BinaryOp::Mul {
-                    let scale = self.eval_param_expr(lhs)?;
-                    let dur = self.eval_duration_expr(rhs)?;
-                    Ok(Duration {
-                        value: ParamExpr::Mul(Box::new(scale), Box::new(dur.value)).simplify(),
-                        unit: dur.unit,
-                    })
-                } else {
-                    Err(self.err("E004", "invalid duration expression", *span, None))
+            })),
+            Expr::DurationOf { body, span } => {
+                let ConstVal::Duration(p) = self.eval_duration_of(body, *span)? else {
+                    unreachable!("eval_duration_of always returns ConstVal::Duration");
+                };
+                Ok(EvalDuration::Concrete(Duration {
+                    value: p,
+                    unit: TimeUnit::Ns,
+                }))
+            }
+            Expr::Ident(id) => match self.const_env.get(&id.name) {
+                Some(ConstVal::Duration(p)) => Ok(EvalDuration::Concrete(Duration {
+                    value: p.clone(),
+                    unit: TimeUnit::Ns,
+                })),
+                Some(ConstVal::Stretch(p)) => Ok(EvalDuration::Stretch(p.clone())),
+                Some(other) => Err(self.err(
+                    "E004",
+                    format!(
+                        "expected duration or stretch for '{}', found {}",
+                        id.name,
+                        const_variant_name(other)
+                    ),
+                    id.span,
+                    None,
+                )),
+                None => Err(self.err(
+                    "E004",
+                    format!("unbound duration or stretch identifier '{}'", id.name),
+                    id.span,
+                    None,
+                )),
+            },
+            Expr::Index { span, .. } => {
+                let val = self.eval_const_val(expr)?;
+                match val {
+                    ConstVal::Duration(p) => Ok(EvalDuration::Concrete(Duration {
+                        value: p,
+                        unit: TimeUnit::Ns,
+                    })),
+                    ConstVal::Stretch(p) => Ok(EvalDuration::Stretch(p)),
+                    other => Err(self.err(
+                        "E004",
+                        format!(
+                            "indexed {} value cannot be used as a duration",
+                            const_variant_name(&other)
+                        ),
+                        *span,
+                        None,
+                    )),
                 }
             }
+            Expr::Unary { op, operand, span } => {
+                let inner = self.eval_duration_inner(operand)?;
+                match op {
+                    UnaryOp::Pos => Ok(inner),
+                    UnaryOp::Neg => Ok(match inner {
+                        EvalDuration::Concrete(d) => EvalDuration::Concrete(Duration {
+                            value: d.value.negate(),
+                            unit: d.unit,
+                        }),
+                        EvalDuration::Stretch(p) => EvalDuration::Stretch(p.negate()),
+                    }),
+                    _ => Err(self.err(
+                        "E004",
+                        format!("unsupported unary operator {op:?} in duration expression"),
+                        *span,
+                        None,
+                    )),
+                }
+            }
+            Expr::Cast {
+                ty, operand, span, ..
+            } => match ty.scalar {
+                ScalarType::Duration => {
+                    let inner = self.eval_duration_inner(operand)?;
+                    Ok(EvalDuration::Concrete(inner.into_duration()))
+                }
+                ScalarType::Stretch => match self.eval_duration_inner(operand)? {
+                    EvalDuration::Stretch(p) => Ok(EvalDuration::Stretch(p)),
+                    EvalDuration::Concrete(_) => Err(self.err(
+                        "E006",
+                        "cannot cast a concrete duration to 'stretch'",
+                        *span,
+                        None,
+                    )),
+                },
+                _ => Err(self.err(
+                    "E004",
+                    format!("cannot use cast to {:?} as a duration", ty.scalar),
+                    *span,
+                    None,
+                )),
+            },
+            Expr::Binary { op, lhs, rhs, span } => match op {
+                BinaryOp::Add | BinaryOp::Sub => {
+                    let l = self.eval_duration_inner(lhs)?;
+                    let r = self.eval_duration_inner(rhs)?;
+                    let combine = |a: ParamExpr, b: ParamExpr| match op {
+                        BinaryOp::Add => ParamExpr::Add(Box::new(a), Box::new(b)).simplify(),
+                        BinaryOp::Sub => ParamExpr::Sub(Box::new(a), Box::new(b)).simplify(),
+                        _ => unreachable!(),
+                    };
+                    match (l, r) {
+                        (EvalDuration::Stretch(a), EvalDuration::Stretch(b)) => {
+                            Ok(EvalDuration::Stretch(combine(a, b)))
+                        }
+                        (EvalDuration::Stretch(a), EvalDuration::Concrete(d)) => {
+                            Ok(EvalDuration::Concrete(Duration {
+                                value: combine(a, d.value),
+                                unit: d.unit,
+                            }))
+                        }
+                        (EvalDuration::Concrete(d), EvalDuration::Stretch(b)) => {
+                            Ok(EvalDuration::Concrete(Duration {
+                                value: combine(d.value, b),
+                                unit: d.unit,
+                            }))
+                        }
+                        (EvalDuration::Concrete(a), EvalDuration::Concrete(b)) => {
+                            if a.unit == b.unit {
+                                Ok(EvalDuration::Concrete(Duration {
+                                    value: combine(a.value, b.value),
+                                    unit: a.unit,
+                                }))
+                            } else if let (Some(ma), Some(mb)) =
+                                (si_unit_to_ns(a.unit), si_unit_to_ns(b.unit))
+                            {
+                                let a_ns = ParamExpr::Mul(
+                                    Box::new(a.value),
+                                    Box::new(ParamExpr::Const(ma)),
+                                )
+                                .simplify();
+                                let b_ns = ParamExpr::Mul(
+                                    Box::new(b.value),
+                                    Box::new(ParamExpr::Const(mb)),
+                                )
+                                .simplify();
+                                Ok(EvalDuration::Concrete(Duration {
+                                    value: combine(a_ns, b_ns),
+                                    unit: TimeUnit::Ns,
+                                }))
+                            } else {
+                                Err(self.err(
+                                    "E006",
+                                    "cannot mix hardware-dependent 'dt' and SI time units in duration expression",
+                                    *span,
+                                    None,
+                                ))
+                            }
+                        }
+                    }
+                }
+                BinaryOp::Mul => {
+                    let lhs_dur = self.eval_duration_inner(lhs);
+                    let rhs_dur = self.eval_duration_inner(rhs);
+                    match (lhs_dur, rhs_dur) {
+                        (Ok(_), Ok(_)) => Err(self.err(
+                            "E006",
+                            "cannot multiply two duration/stretch values (non-linear timing operation)",
+                            *span,
+                            None,
+                        )),
+                        (Ok(dur), Err(_)) => {
+                            let scale = self.eval_param_expr(rhs)?;
+                            Ok(scale_eval_duration(dur, scale, false))
+                        }
+                        (Err(_), Ok(dur)) => {
+                            let scale = self.eval_param_expr(lhs)?;
+                            Ok(scale_eval_duration(dur, scale, true))
+                        }
+                        (Err(e_l), Err(e_r)) => {
+                            if self.eval_param_expr(lhs).is_ok() {
+                                Err(e_r)
+                            } else {
+                                Err(e_l)
+                            }
+                        }
+                    }
+                }
+                BinaryOp::Div => {
+                    if self.eval_duration_inner(rhs).is_ok() {
+                        return Err(self.err(
+                            "E006",
+                            "cannot divide by a duration or stretch in a delay expression",
+                            *span,
+                            None,
+                        ));
+                    }
+                    let dur = self.eval_duration_inner(lhs)?;
+                    let scale = self.eval_param_expr(rhs)?;
+                    if scale.is_zero() {
+                        return Err(self.err("E006", "division by zero in duration", *span, None));
+                    }
+                    Ok(match dur {
+                        EvalDuration::Concrete(d) => EvalDuration::Concrete(Duration {
+                            value: ParamExpr::Div(Box::new(d.value), Box::new(scale)).simplify(),
+                            unit: d.unit,
+                        }),
+                        EvalDuration::Stretch(p) => EvalDuration::Stretch(
+                            ParamExpr::Div(Box::new(p), Box::new(scale)).simplify(),
+                        ),
+                    })
+                }
+                _ => Err(self.err(
+                    "E006",
+                    format!("unsupported operator {op:?} in duration expression"),
+                    *span,
+                    None,
+                )),
+            },
             other => Err(self.err(
                 "E004",
                 "expected duration with explicit time unit (e.g. '100ns' or '50dt')",
@@ -4276,6 +4746,58 @@ impl<'a> Lowerer<'a> {
                 None,
             )),
         }
+    }
+}
+
+/// Result of evaluating a timing expression inside `delay[...]`.
+///
+/// `Stretch` stays unit-polymorphic during composition (so both `10ns + g` and
+/// `10dt + g` work while `10dt + 10ns` is still rejected), and resolves to
+/// `TimeUnit::Ns` at the boundary so `durationof({ delay[s] $0; })` preserves
+/// the symbolic term instead of tripping the `TimeUnit::Dt` guard.
+enum EvalDuration {
+    Concrete(Duration),
+    Stretch(ParamExpr),
+}
+
+impl EvalDuration {
+    fn into_duration(self) -> Duration {
+        match self {
+            Self::Concrete(d) => d,
+            Self::Stretch(p) => Duration {
+                value: p,
+                unit: TimeUnit::Ns,
+            },
+        }
+    }
+}
+
+fn scale_eval_duration(dur: EvalDuration, scale: ParamExpr, scale_first: bool) -> EvalDuration {
+    let mul = |a: ParamExpr, b: ParamExpr| {
+        if scale_first {
+            ParamExpr::Mul(Box::new(b), Box::new(a)).simplify()
+        } else {
+            ParamExpr::Mul(Box::new(a), Box::new(b)).simplify()
+        }
+    };
+    match dur {
+        EvalDuration::Concrete(d) => EvalDuration::Concrete(Duration {
+            value: mul(d.value, scale),
+            unit: d.unit,
+        }),
+        EvalDuration::Stretch(p) => EvalDuration::Stretch(mul(p, scale)),
+    }
+}
+
+/// Nanoseconds per unit for SI time units (`None` for hardware-dependent `dt`).
+fn si_unit_to_ns(unit: TimeUnit) -> Option<f64> {
+    match unit {
+        TimeUnit::Dt => None,
+        TimeUnit::Ps => Some(1e-3),
+        TimeUnit::Ns => Some(1.0),
+        TimeUnit::Us => Some(1e3),
+        TimeUnit::Ms => Some(1e6),
+        TimeUnit::S => Some(1e9),
     }
 }
 

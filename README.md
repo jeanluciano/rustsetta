@@ -118,7 +118,7 @@ The `%%qasm3` cell magic lints the cell and renders the circuit with the chosen 
 | **Gates & broadcasts** | stdgates, user-defined `gate name(params) qubits { ... }`, register broadcasting, unknown hardware gates |
 | **Subroutines** | `def f(params) -> T { ... }` with scope-isolated inlining, `return expr;` / `return measure q;`, `extern f(types);` declarations (calls pass through as opaque gates, rejected by emitters per policy D8), `quantumCallExpression` (`h q`, `rz(pi/2) q`) |
 | **Modifiers & phase** | `inv @`, `pow(k) @`, `ctrl @`, `ctrl(n) @`, `negctrl @`, `negctrl(n) @`, `gphase(theta);` |
-| **Non-unitary & timing** | `c = measure q;`, `measure q -> c;`, `reset q;`, `barrier [qubit...];`, `delay[100ns] q;`, `delay[50dt] q;` |
+| **Non-unitary & timing** | `c = measure q;`, `measure q -> c;`, `reset q;`, `barrier [qubit...];`, `delay[100ns] q;`, `delay[50dt] q;`, `stretch` declarations & linear timing arithmetic (`+`, `-`, scalar `*`/`/`), `duration` arithmetic, `durationof({ ... })` (SI units + symbolic stretches) |
 | **Control flow** | compile-time `for <type> i in [a:b]` / `[a:s:b]` / `{...}`, real-time `if (cond) { ... } else { ... }`, `end;`, `nop`, `box { ... }`, `output <type> <name>;`, `#pragma`/`@annotation` directives, `qreg`/`creg` desugaring, `defcal` stubs |
 | **Classical runtime** | bit-target const assignment `c[i] = 1;`, measured-bit reads in `if` conditions (`ClbitRead`/`ClbitSliceRead`), `IntCmp` relational conditions, `And`/`Or`/`Not` condition trees |
 
@@ -143,6 +143,7 @@ Deferred below). They are therefore listed under Deferred, not here.
 - `def` with `creg`/`qreg` arguments — deferred `E006` (compile-time `readonly`/`mutable array[...]` references are supported)
 - Runtime array mutation (`a[i] = ...;`, `a = ...;`) — deferred `E006` (arrays are compile-time constants)
 - `extern` with quantum arguments — rejected `E006`/`E001` (no quantum ABI in CircuitIr)
+- `durationof({ ... })` over hardware-dependent `dt` delays, mixing `dt` and SI units in duration arithmetic, and non-linear `stretch` operations (`a * b`, `1 / a`, `a ** 2`) — rejected `E006`
 
 ### Specification parity
 

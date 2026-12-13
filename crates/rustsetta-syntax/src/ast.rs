@@ -31,6 +31,7 @@ pub enum ScalarType {
     Angle,
     Bool,
     Duration,
+    Stretch,
     Complex,
 }
 
@@ -478,6 +479,10 @@ pub enum Expr {
         elems: Vec<Expr>,
         span: SourceSpan,
     },
+    DurationOf {
+        body: Vec<Stmt>,
+        span: SourceSpan,
+    },
 }
 
 impl Expr {
@@ -494,7 +499,8 @@ impl Expr {
             | Self::Cast { span, .. }
             | Self::Call { span, .. }
             | Self::QuantumCall { span, .. }
-            | Self::ArrayLiteral { span, .. } => *span,
+            | Self::ArrayLiteral { span, .. }
+            | Self::DurationOf { span, .. } => *span,
             Self::Ident(id) => id.span,
         }
     }

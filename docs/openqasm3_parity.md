@@ -37,7 +37,7 @@ human-readable companion to two machine-checkable artifacts:
 | **Gates & broadcasts** | stdgates, user-defined `gate name(params) qubits { ... }`, register broadcasting, unknown hardware gates |
 | **Subroutines** | `def f(params) -> T { ... }` with scope-isolated inlining, `return expr;` / `return measure q;`, `extern f(types);` declarations (calls pass through as opaque gates, rejected by emitters per policy D8), `quantumCallExpression` (`h q`, `rz(pi/2) q`) |
 | **Modifiers & phase** | `inv @`, `pow(k) @`, `ctrl @`, `ctrl(n) @`, `negctrl @`, `negctrl(n) @`, `gphase(theta);` |
-| **Non-unitary & timing** | `c = measure q;`, `measure q -> c;`, `reset q;`, `barrier [qubit...];`, `delay[100ns] q;`, `delay[50dt] q;` |
+| **Non-unitary & timing** | `c = measure q;`, `measure q -> c;`, `reset q;`, `barrier [qubit...];`, `delay[100ns] q;`, `delay[50dt] q;`, `stretch` declarations & linear timing arithmetic (`+`, `-`, scalar `*`/`/`), `duration` arithmetic, `durationof({ ... })` (SI units + symbolic stretches) |
 | **Control flow** | compile-time `for <type> i in [a:b]` / `[a:s:b]` / `{...}`, real-time `if (cond) { ... } else { ... }`, `end;`, `nop`, `box { ... }`, `output <type> <name>;`, `#pragma`/`@annotation` directives, `qreg`/`creg` desugaring, `defcal` stubs |
 | **Classical runtime** | bit-target const assignment `c[i] = 1;`, measured-bit reads in `if` conditions (`ClbitRead`/`ClbitSliceRead`), `IntCmp` relational conditions, `And`/`Or`/`Not` condition trees |
 
@@ -69,13 +69,14 @@ mis-compiled:
 - `def` with `creg`/`qreg` arguments — deferred `E006` (compile-time `readonly`/`mutable array[...]` references are supported)
 - Runtime array mutation (`a[i] = ...;`, `a = ...;`) — deferred `E006` (arrays are compile-time constants)
 - `extern` with quantum arguments — rejected `E006`/`E001` (no quantum ABI in CircuitIr)
+- `durationof({ ... })` over hardware-dependent `dt` delays, mixing `dt` and SI units in duration arithmetic, and non-linear `stretch` operations (`a * b`, `1 / a`, `a ** 2`) — rejected `E006`
 
 ## Not implemented
 
 No handler exists; the parser reports a syntax error (`E001`). These are the
 grammar rules with no rustsetta counterpart (see `docs/grammar_coverage.md`):
 
-`durationof`, `stretch`, `cal` blocks, `defcalgrammar`.
+`cal` blocks, `defcalgrammar`.
 
 ## Known divergences from the spec
 
@@ -132,9 +133,9 @@ moment. Verified unitarily exact against `p(γ)⊗I · ctrl@U(θ,φ,λ)` in
 
 | Status | Count | Examples |
 |---|---|---|
-| `compiles` | 11 | `gateteleport`, `inverseqft1`, `inverseqft2`, `qec`, `qft`, `qpt`, `rb`, `rus`, `teleport`, `varteleport`, `vqe` |
-| `deferred` | 5 | `adder`, `arrays`, `dd`, `defcal`, `t1` (use arrays/`stretch`/`box`/defcal grammar) |
-| `error` | 5 | `alignment` (uses `stretch`), `cphase` (redefines `cphase` with a different signature), `ipe`, `msd` (upstream defect), `scqec` |
+| `compiles` | 12 | `alignment`, `gateteleport`, `inverseqft1`, `inverseqft2`, `qec`, `qft`, `qpt`, `rb`, `rus`, `teleport`, `varteleport`, `vqe` |
+| `deferred` | 4 | `adder`, `arrays`, `defcal`, `t1` (use mutable arrays / `defcalgrammar` / runtime classical ops) |
+| `error` | 5 | `cphase` (redefines `cphase` with a different signature), `dd` (calls undeclared 0-param `u $3;` after lowering all `stretch`/`durationof`/`delay` statements), `ipe`, `msd` (upstream defect), `scqec` |
 
 **Upstream example defect — `cphase.qasm`.** The vendored `cphase.qasm` example fails
 with `[E004] unbound qubit register or alias 'q'` because it omits `qubit[2] q;` before

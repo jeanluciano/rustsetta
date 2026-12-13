@@ -557,3 +557,91 @@ def test_arrays_example_parses_cleanly_and_defers_on_mutation():
     assert "E006" in msg
     assert "array mutation" in msg
 
+
+# ---------------------------------------------------------------------------
+# Hardware timing: stretch, durationof, and timing expressions
+# ---------------------------------------------------------------------------
+
+
+def test_durationof_si_lowers_and_emits_across_backends():
+    qasm = """
+        OPENQASM 3.0;
+        duration d = durationof({ x $0; delay[10ns] $0; delay[2us] $0; });
+        qubit[1] q;
+        delay[d] q[0];
+    """
+    ir = rustsetta.compile(qasm)
+    assert ir["num_qubits"] == 1
+    assert ir["instructions"] == [
+        {
+            "op": "delay",
+            "duration": {"kind": "const", "value": 2010.0},
+            "unit": "ns",
+            "qubits": [0],
+        }
+    ]
+
+    circ = rustsetta.build_cirq_circuit(qasm)
+    ops = list(circ.all_operations())
+    assert len(ops) == 1
+    assert ops[0].gate.duration.total_picos() == 2_010_000
+
+    qc = rustsetta.build_qiskit_circuit(qasm)
+    assert len(qc.data) == 1
+    assert qc.data[0].operation.name == "delay"
+
+    stim_text = rustsetta.to_stim(qasm)
+    assert "TICK" in stim_text
+
+
+def test_stretch_delays_lower_emit_stim_and_reject_cirq_qiskit():
+    qasm = """
+        OPENQASM 3.0;
+        include "stdgates.inc";
+        stretch g;
+        qubit[1] q;
+        delay[g] q[0];
+        delay[2 * g] q[0];
+        delay[g / 2] q[0];
+    """
+    ir = rustsetta.compile(qasm)
+    delays = [i for i in ir["instructions"] if i["op"] == "delay"]
+    assert len(delays) == 3
+    assert delays[0]["duration"] == {"kind": "symbol", "name": "g"}
+    assert delays[1]["duration"]["kind"] == "mul"
+    assert delays[2]["duration"]["kind"] == "div"
+
+    # Stim emits TICK for delays
+    stim_text = rustsetta.to_stim(qasm)
+    assert stim_text.count("TICK") == 3
+
+    # Cirq and Qiskit reject symbolic stretch delays cleanly
+    with pytest.raises((rustsetta.QasmError, ValueError)):
+        rustsetta.to_cirq_json(qasm)
+    with pytest.raises(rustsetta.QasmError, match="symbolic delay"):
+        rustsetta.build_qiskit_circuit(qasm)
+
+
+def test_timing_errors_report_e006():
+    for qasm in [
+        "OPENQASM 3.0; duration d = durationof({ delay[50dt] $0; });",
+        "OPENQASM 3.0; stretch a; stretch b; duration d = a * b;",
+        "OPENQASM 3.0; stretch a; duration d = 1 / a;",
+        "OPENQASM 3.0; stretch a; stretch b = a / 0;",
+        "OPENQASM 3.0; qubit[1] q; delay[10dt + 10ns] q[0];",
+    ]:
+        with pytest.raises(rustsetta.QasmError) as exc_info:
+            rustsetta.compile(qasm)
+        assert "E006" in str(exc_info.value), f"expected E006 for {qasm!r}, got {exc_info.value}"
+
+
+def test_alignment_example_compiles_cleanly():
+    from pathlib import Path
+
+    src = (Path(__file__).parent / "spec/examples/alignment.qasm").read_text()
+    ir = rustsetta.compile(src)
+    assert ir["num_qubits"] == 3
+    delays = [i for i in ir["instructions"] if i["op"] == "delay"]
+    assert len(delays) == 2
+
+

@@ -553,4 +553,197 @@ if (c[0] == 1) {
         "#;
         assert_eq!(compile_qasm3(huge_uninit).unwrap_err()[0].code, "E007");
     }
+
+    #[test]
+    fn lowers_stretch_declarations_linear_arithmetic_and_delays() {
+        let src = r#"
+            OPENQASM 3.0;
+            include "stdgates.inc";
+            stretch a;
+            stretch b;
+            stretch c = a + b;
+            stretch d = 2 * a - b / 2;
+            duration start = -0.5 * durationof({ x $0; delay[20ns] $0; }) + a;
+            qubit[2] q;
+            delay[a] q[0];
+            delay[2 * a] q[0];
+            delay[a / 2] q[0];
+            delay[c] q[1];
+            delay[d] q[1];
+            delay[start] q[0];
+        "#;
+        let ir = compile_qasm3(src).expect("stretch linear timing should compile");
+        let delays: Vec<&Duration> = ir
+            .instructions
+            .iter()
+            .filter_map(|i| match i {
+                Instruction::Delay { duration, .. } => Some(duration),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(delays.len(), 6);
+        assert_eq!(delays[0].value, ParamExpr::Symbol("a".into()));
+        assert_eq!(
+            delays[1].value,
+            ParamExpr::Mul(
+                Box::new(ParamExpr::Const(2.0)),
+                Box::new(ParamExpr::Symbol("a".into()))
+            )
+        );
+        assert_eq!(
+            delays[2].value,
+            ParamExpr::Div(
+                Box::new(ParamExpr::Symbol("a".into())),
+                Box::new(ParamExpr::Const(2.0))
+            )
+        );
+        assert_eq!(
+            delays[5].value,
+            ParamExpr::Add(
+                Box::new(ParamExpr::Const(-10.0)),
+                Box::new(ParamExpr::Symbol("a".into()))
+            )
+        );
+        // Outer circuit must only have the 2 declared qubits, not mutated by $0 inside durationof.
+        assert_eq!(ir.num_qubits, 2);
+    }
+
+    #[test]
+    fn lowers_durationof_si_loops_boxes_and_stretch_without_include() {
+        let src = r#"
+            OPENQASM 3.0;
+            stretch s;
+            duration d_si = durationof({
+                x $5;
+                delay[10ns] $5;
+                delay[2us] $5;
+                box {
+                    for int i in [0:2] {
+                        delay[5ns] $5;
+                    }
+                }
+            });
+            duration d_sym = durationof({
+                delay[10ns] $0;
+                delay[s] $0;
+            });
+            duration stride = 1us;
+            qubit[1] q;
+            delay[d_si] q[0];
+            delay[d_sym] q[0];
+            delay[3 * stride] q[0];
+            delay[10dt + 20dt] q[0];
+        "#;
+        let ir = compile_qasm3(src).expect("durationof should lower without stdgates include");
+        // Hardware qubit $5 inside durationof must NOT expand outer num_qubits.
+        assert_eq!(ir.num_qubits, 1);
+        let delays: Vec<&Duration> = ir
+            .instructions
+            .iter()
+            .filter_map(|i| match i {
+                Instruction::Delay { duration, .. } => Some(duration),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(delays.len(), 4);
+        assert_eq!(delays[0].unit, TimeUnit::Ns);
+        assert!((delays[0].value.as_const().unwrap() - 2025.0).abs() < 1e-9);
+        assert_eq!(
+            delays[1].value,
+            ParamExpr::Add(
+                Box::new(ParamExpr::Const(10.0)),
+                Box::new(ParamExpr::Symbol("s".into()))
+            )
+        );
+        assert_eq!(delays[2].unit, TimeUnit::Ns);
+        assert!((delays[2].value.as_const().unwrap() - 3000.0).abs() < 1e-9);
+        assert_eq!(delays[3].unit, TimeUnit::Dt);
+        assert!((delays[3].value.as_const().unwrap() - 30.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn rejects_invalid_timing_and_nonlinear_stretch_ops_with_e006() {
+        let dt_in_durationof = r#"
+            OPENQASM 3.0;
+            duration d = durationof({ delay[50dt] $0; });
+        "#;
+        let errs = compile_qasm3(dt_in_durationof).unwrap_err();
+        assert_eq!(errs[0].code, "E006");
+        assert!(errs[0].message.contains("dt"));
+
+        let dt_in_duration_var = r#"
+            OPENQASM 3.0;
+            duration d = 50dt;
+        "#;
+        assert_eq!(compile_qasm3(dt_in_duration_var).unwrap_err()[0].code, "E006");
+
+        let mixed_dt_si = r#"
+            OPENQASM 3.0;
+            qubit[1] q;
+            delay[10dt + 10ns] q[0];
+        "#;
+        assert_eq!(compile_qasm3(mixed_dt_si).unwrap_err()[0].code, "E006");
+
+        for bad_expr in [
+            "duration d = a * b;",
+            "duration d = a / b;",
+            "duration d = 1 / a;",
+            "duration d = 10ns / a;",
+            "duration d = a ** 2;",
+            "stretch c = a / 0;",
+        ] {
+            let src = format!("OPENQASM 3.0;\nstretch a;\nstretch b;\n{bad_expr}\n");
+            let errs = compile_qasm3(&src)
+                .unwrap_err_or_else_msg(bad_expr);
+            assert_eq!(errs[0].code, "E006", "expected E006 for `{bad_expr}`, got {:?}", errs);
+        }
+
+        // Direct non-linear ops inside delay[...]
+        for bad_delay in [
+            "delay[a * b] q[0];",
+            "delay[1 / a] q[0];",
+            "delay[a / 0] q[0];",
+            "delay[a ** 2] q[0];",
+        ] {
+            let src = format!("OPENQASM 3.0;\nstretch a;\nstretch b;\nqubit[1] q;\n{bad_delay}\n");
+            let errs = compile_qasm3(&src).unwrap_err();
+            assert_eq!(errs[0].code, "E006", "expected E006 for `{bad_delay}`, got {:?}", errs);
+        }
+
+        // Cannot initialize stretch with a concrete duration or declare const stretch
+        let bad_init = "OPENQASM 3.0;\nstretch s = 100ns;\n";
+        assert_eq!(compile_qasm3(bad_init).unwrap_err()[0].code, "E004");
+
+        let const_stretch = "OPENQASM 3.0;\nstretch a;\nconst stretch b = a;\n";
+        assert_eq!(compile_qasm3(const_stretch).unwrap_err()[0].code, "E004");
+
+        // Stretch must not leak into gate rotation angles
+        let stretch_as_angle = "OPENQASM 3.0;\ninclude \"stdgates.inc\";\nstretch g;\nqubit[1] q;\nrz(g) q[0];\n";
+        assert_eq!(compile_qasm3(stretch_as_angle).unwrap_err()[0].code, "E004");
+    }
+
+    trait ExpectErrMsg<E> {
+        fn unwrap_err_or_else_msg(self, ctx: &str) -> E;
+    }
+    impl<T: std::fmt::Debug, E> ExpectErrMsg<E> for Result<T, E> {
+        fn unwrap_err_or_else_msg(self, ctx: &str) -> E {
+            match self {
+                Ok(v) => panic!("expected error for `{ctx}`, but compiled cleanly: {v:?}"),
+                Err(e) => e,
+            }
+        }
+    }
+
+    #[test]
+    fn compiles_official_alignment_example() {
+        let src = include_str!("../../../tests/spec/examples/alignment.qasm");
+        let ir = compile_qasm3(src).expect("alignment.qasm should compile cleanly");
+        assert_eq!(ir.num_qubits, 3);
+        let delay_count = ir
+            .instructions
+            .iter()
+            .filter(|i| matches!(i, Instruction::Delay { .. }))
+            .count();
+        assert_eq!(delay_count, 2);
+    }
 }

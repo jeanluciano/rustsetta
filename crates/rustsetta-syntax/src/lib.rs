@@ -458,4 +458,46 @@ mod tests {
             parsed.errors
         );
     }
+
+    #[test]
+    fn parses_stretch_and_durationof_expressions() {
+        let src = r#"
+            OPENQASM 3.0;
+            stretch g;
+            stretch h = 2 * g;
+            duration d = -0.5 * durationof({ x $0; delay[10ns] $0; }) + g;
+            duration d2 = duration(g);
+            stretch s2 = stretch(g);
+            def pad(stretch s, qubit q) { delay[s] q; }
+            extern calibrate(stretch);
+        "#;
+        let parsed = parse_qasm3_source(src);
+        assert!(parsed.errors.is_empty(), "unexpected errors: {:?}", parsed.errors);
+        assert!(parsed.program.stmts.iter().any(|s| matches!(
+            s,
+            ast::Stmt::ClassicalDecl {
+                ty: ast::TypeSpec { scalar: ast::ScalarType::Stretch, .. },
+                init: None,
+                ..
+            }
+        )));
+        assert!(parsed.program.stmts.iter().any(|s| matches!(
+            s,
+            ast::Stmt::ClassicalDecl {
+                ty: ast::TypeSpec { scalar: ast::ScalarType::Duration, .. },
+                init: Some(ast::ClassicalInit::Expr(ast::Expr::Binary { .. })),
+                ..
+            }
+        )));
+    }
+
+    #[test]
+    fn rejects_durationof_without_parens() {
+        let bad = "OPENQASM 3.0;\nduration d = durationof { x $0; };\n";
+        let parsed = parse_qasm3_source(bad);
+        assert!(
+            !parsed.errors.is_empty(),
+            "durationof without parentheses should fail syntax check"
+        );
+    }
 }

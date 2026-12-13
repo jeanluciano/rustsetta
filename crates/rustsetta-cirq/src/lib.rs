@@ -242,4 +242,32 @@ mod tests {
         // For now, verify the circuit emits without error.
         assert_eq!(v["cirq_type"], "Circuit");
     }
+
+    #[test]
+    fn emits_durationof_si_delay_as_wait_gate_and_rejects_stretch() {
+        let v = emit(
+            r#"
+            OPENQASM 3.0;
+            duration d = durationof({ x $0; delay[10ns] $0; delay[2us] $0; });
+            qubit[1] q;
+            delay[d] q[0];
+            "#,
+        );
+        let moments = v["moments"].as_array().unwrap();
+        let op = &moments[0]["operations"][0];
+        assert_eq!(op["gate"]["cirq_type"], "WaitGate");
+        assert_eq!(op["gate"]["duration"]["picos"], 2_010_000);
+
+        let ir = compile_qasm3(
+            r#"
+            OPENQASM 3.0;
+            stretch g;
+            qubit[1] q;
+            delay[2 * g] q[0];
+            "#,
+        )
+        .expect("stretch delay should lower");
+        let err = emit_circuit_value(&ir).unwrap_err();
+        assert!(matches!(err, CirqEmitError::SymbolicDuration));
+    }
 }
