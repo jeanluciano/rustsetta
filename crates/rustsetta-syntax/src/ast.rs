@@ -51,6 +51,25 @@ pub enum ClassicalInit {
 pub enum AssignRhs {
     Expr(Expr),
     Measure(GateOperand),
+    /// Augmented assignment `x op= rhs;` (grammar `assignmentStatement`).
+    Compound(CompoundOp, Box<Expr>),
+}
+
+/// `CompoundAssignmentOperator` (grammar `qasm3Lexer.g4:125`): the op of an
+/// augmented assignment `x op= rhs;`.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub enum CompoundOp {
+    Plus,
+    Minus,
+    Star,
+    Slash,
+    Percent,
+    Pow,
+    BitAnd,
+    BitOr,
+    BitXor,
+    Shl,
+    Shr,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -175,6 +194,23 @@ pub enum Stmt {
         name: Ident,
         span: SourceSpan,
     },
+    Def {
+        name: Ident,
+        params: Vec<DefParameter>,
+        return_type: Option<TypeSpec>,
+        body: Vec<Stmt>,
+        span: SourceSpan,
+    },
+    Return {
+        value: Option<ReturnExpr>,
+        span: SourceSpan,
+    },
+    Extern {
+        name: Ident,
+        args: Vec<ExternArgument>,
+        return_type: Option<TypeSpec>,
+        span: SourceSpan,
+    },
     Unsupported {
         construct: String,
         span: SourceSpan,
@@ -208,7 +244,11 @@ impl Stmt {
             | Self::Break { span, .. }
             | Self::Continue { span, .. }
             | Self::OutputDecl { span, .. }
-            | Self::Unsupported { span, .. } => *span,
+            | Self::Return { span, .. }
+            | Self::Def { span, .. }
+            | Self::Extern { span, .. } => *span,
+
+            Self::Unsupported { span, .. } => *span,
         }
     }
 }
@@ -277,6 +317,12 @@ pub struct AliasExpr {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum ReturnExpr {
+    Expr(Expr),
+    Measure(GateOperand),
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum ForIterable {
     Range(RangeExpr),
     Set(Vec<Expr>),
@@ -288,6 +334,32 @@ pub struct SwitchCaseStmt {
     pub values: Vec<Expr>,
     pub body: Vec<Stmt>,
     pub span: SourceSpan,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum DefParameterType {
+    Scalar(TypeSpec),
+    Qubit(TypeSpec),
+    CregLike { name: Ident, span: SourceSpan },
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DefParameter {
+    pub ty: DefParameterType,
+    pub name: Ident,
+    pub span: SourceSpan,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum ExternArgument {
+    Scalar(TypeSpec),
+    Creg {
+        name: Option<Ident>,
+        span: SourceSpan,
+    },
+    ArrayRef {
+        span: SourceSpan,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -366,6 +438,12 @@ pub enum Expr {
         args: Vec<Expr>,
         span: SourceSpan,
     },
+    QuantumCall {
+        name: Ident,
+        args: Vec<Expr>,
+        qubits: Vec<GateOperand>,
+        span: SourceSpan,
+    },
     Cast {
         ty: Box<TypeSpec>,
         designator: Option<Box<Expr>>,
@@ -386,7 +464,8 @@ impl Expr {
             | Self::Unary { span, .. }
             | Self::Binary { span, .. }
             | Self::Cast { span, .. }
-            | Self::Call { span, .. } => *span,
+            | Self::Call { span, .. }
+            | Self::QuantumCall { span, .. } => *span,
             Self::Ident(id) => id.span,
         }
     }

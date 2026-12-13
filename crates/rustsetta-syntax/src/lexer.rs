@@ -228,12 +228,32 @@ impl<'a> Lexer<'a> {
                 '{' => TokenKind::LBrace,
                 '}' => TokenKind::RBrace,
                 '~' => TokenKind::Tilde,
-                '^' => TokenKind::Caret,
-                '%' => TokenKind::Percent,
-                '/' => TokenKind::Slash,
+                '^' => {
+                    if self.eat_char('=') {
+                        TokenKind::CaretEq
+                    } else {
+                        TokenKind::Caret
+                    }
+                }
+                '%' => {
+                    if self.eat_char('=') {
+                        TokenKind::PercentEq
+                    } else {
+                        TokenKind::Percent
+                    }
+                }
+                '/' => {
+                    if self.eat_char('=') {
+                        TokenKind::SlashEq
+                    } else {
+                        TokenKind::Slash
+                    }
+                }
                 '+' => {
                     if self.eat_char('+') {
                         TokenKind::PlusPlus
+                    } else if self.eat_char('=') {
+                        TokenKind::PlusEq
                     } else {
                         TokenKind::Plus
                     }
@@ -241,13 +261,21 @@ impl<'a> Lexer<'a> {
                 '-' => {
                     if self.eat_char('>') {
                         TokenKind::Arrow
+                    } else if self.eat_char('=') {
+                        TokenKind::MinusEq
                     } else {
                         TokenKind::Minus
                     }
                 }
                 '*' => {
                     if self.eat_char('*') {
-                        TokenKind::StarStar
+                        if self.eat_char('=') {
+                            TokenKind::StarStarEq
+                        } else {
+                            TokenKind::StarStar
+                        }
+                    } else if self.eat_char('=') {
+                        TokenKind::StarEq
                     } else {
                         TokenKind::Star
                     }
@@ -268,7 +296,11 @@ impl<'a> Lexer<'a> {
                 }
                 '<' => {
                     if self.eat_char('<') {
-                        TokenKind::Shl
+                        if self.eat_char('=') {
+                            TokenKind::ShlEq
+                        } else {
+                            TokenKind::Shl
+                        }
                     } else if self.eat_char('=') {
                         TokenKind::LtEq
                     } else {
@@ -277,7 +309,11 @@ impl<'a> Lexer<'a> {
                 }
                 '>' => {
                     if self.eat_char('>') {
-                        TokenKind::Shr
+                        if self.eat_char('=') {
+                            TokenKind::ShrEq
+                        } else {
+                            TokenKind::Shr
+                        }
                     } else if self.eat_char('=') {
                         TokenKind::GtEq
                     } else {
@@ -287,6 +323,8 @@ impl<'a> Lexer<'a> {
                 '&' => {
                     if self.eat_char('&') {
                         TokenKind::AmpAmp
+                    } else if self.eat_char('=') {
+                        TokenKind::AmpEq
                     } else {
                         TokenKind::Amp
                     }
@@ -294,6 +332,8 @@ impl<'a> Lexer<'a> {
                 '|' => {
                     if self.eat_char('|') {
                         TokenKind::PipePipe
+                    } else if self.eat_char('=') {
+                        TokenKind::PipeEq
                     } else {
                         TokenKind::Pipe
                     }

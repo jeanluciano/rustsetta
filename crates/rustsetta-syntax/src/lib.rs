@@ -271,4 +271,93 @@ mod tests {
             parsed.errors
         );
     }
+
+    #[test]
+    fn parses_def_return_and_extern_declarations() {
+        let src = r#"
+            OPENQASM 3.0;
+            def f(qubit q) { h q; }
+            def g(int a, qubit q) { return measure q; }
+            def h() -> int { return 1; }
+            qubit[1] q;
+            f(q[0]);
+            f q;
+            g(1) q[0];
+            int x = h();
+            extern vote(bit[32]) -> bit;
+            extern get_parameter(uint[16]);
+            return;
+        "#;
+        let parsed = parse_qasm3_source(src);
+        assert!(parsed.errors.is_empty(), "unexpected errors: {:?}", parsed.errors);
+        // def with one qubit param
+        assert!(parsed.program.stmts.iter().any(|s| matches!(s,
+            ast::Stmt::Def { params, .. } if params.len() == 1
+                && matches!(params[0].ty, ast::DefParameterType::Qubit(_))
+        )));
+        // def with scalar + qubit params and a measure return
+        assert!(parsed.program.stmts.iter().any(|s| matches!(s,
+            ast::Stmt::Def { params, return_type: None, body, .. } if params.len() == 2
+                && matches!(body[..], [ast::Stmt::Return { value: Some(ast::ReturnExpr::Measure(_)), .. }])
+        )));
+        // def with return signature
+        assert!(parsed.program.stmts.iter().any(|s| matches!(s,
+            ast::Stmt::Def { return_type: Some(_), .. }
+        )));
+        // paren-only def call: GateCall with no qubit operands
+        assert!(parsed.program.stmts.iter().any(|s| matches!(s,
+            ast::Stmt::GateCall { qubits, .. } if qubits.is_empty()
+        )));
+        // extern declaration with a return signature
+        assert!(parsed.program.stmts.iter().any(|s| matches!(s,
+            ast::Stmt::Extern { return_type: Some(_), .. }
+        )));
+        // extern declaration without a return signature
+        assert!(parsed.program.stmts.iter().any(|s| matches!(s,
+            ast::Stmt::Extern { return_type: None, .. }
+        )));
+        // bare return statement
+        assert!(parsed.program.stmts.iter().any(|s| matches!(s,
+            ast::Stmt::Return { value: None, .. }
+        )));
+    }
+
+    #[test]
+    fn parses_quantum_call_expressions() {
+        let src = r#"
+            OPENQASM 3.0;
+            qubit[2] q;
+            def f(qubit q) -> bit { return h q; }
+            f(q[0]);
+        "#;
+        let parsed = parse_qasm3_source(src);
+        assert!(parsed.errors.is_empty(), "unexpected errors: {:?}", parsed.errors);
+        // `return h q;` inside the def parses as ReturnExpr::Expr(Expr::QuantumCall)
+        let found = parsed.program.stmts.iter().any(|s| match s {
+            ast::Stmt::Def { body, .. } => body.iter().any(|b| matches!(b,
+                ast::Stmt::Return { value: Some(ast::ReturnExpr::Expr(ast::Expr::QuantumCall { qubits, .. })), .. }
+                    if qubits.len() == 1
+            )),
+            _ => false,
+        });
+        assert!(found, "expected Expr::QuantumCall in return position");
+    }
+
+    #[test]
+    fn parses_def_with_creg_like_register_param() {
+        let src = r#"
+            OPENQASM 3.0;
+            def f(creg c, qreg q) { }
+        "#;
+        let parsed = parse_qasm3_source(src);
+        assert!(parsed.errors.is_empty(), "unexpected errors: {:?}", parsed.errors);
+        let def = parsed.program.stmts.iter().find_map(|s| match s {
+            ast::Stmt::Def { params, .. } => Some(params),
+            _ => None,
+        });
+        let params = def.expect("expected a Def statement");
+        assert_eq!(params.len(), 2);
+        assert!(matches!(params[0].ty, ast::DefParameterType::CregLike { .. }));
+        assert!(matches!(params[1].ty, ast::DefParameterType::CregLike { .. }));
+    }
 }

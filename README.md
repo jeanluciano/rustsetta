@@ -116,6 +116,7 @@ The `%%qasm3` cell magic lints the cell and renders the circuit with the chosen 
 | **Indexing & aliases** | `q[i]`, `q[a:b]`, `q[a:step:b]`, `q[{0, 2}]`, `q1 ++ q2`, `let alias = ...;` |
 | **Expressions** | arithmetic, comparisons, bitwise ops, compound boolean conditions `&&`/`||`/`!`, relational comparisons `<`/`<=`/`>`/`>=` over measured bits, `pi`/`π`, `tau`/`τ`, `euler`/`ℇ`, `sin`/`cos`/`tan`/`asin`/`acos`/`atan`/`exp`/`ln`/`sqrt` |
 | **Gates & broadcasts** | stdgates, user-defined `gate name(params) qubits { ... }`, register broadcasting, unknown hardware gates |
+| **Subroutines** | `def f(params) -> T { ... }` with scope-isolated inlining, `return expr;` / `return measure q;`, `extern f(types);` declarations (calls pass through as opaque gates, rejected by emitters per policy D8), `quantumCallExpression` (`h q`, `rz(pi/2) q`) |
 | **Modifiers & phase** | `inv @`, `pow(k) @`, `ctrl @`, `ctrl(n) @`, `negctrl @`, `negctrl(n) @`, `gphase(theta);` |
 | **Non-unitary & timing** | `c = measure q;`, `measure q -> c;`, `reset q;`, `barrier [qubit...];`, `delay[100ns] q;`, `delay[50dt] q;` |
 | **Control flow** | compile-time `for <type> i in [a:b]` / `[a:s:b]` / `{...}`, real-time `if (cond) { ... } else { ... }`, `end;`, `nop`, `box { ... }`, `output <type> <name>;`, `#pragma`/`@annotation` directives, `qreg`/`creg` desugaring, `defcal` stubs |
@@ -138,6 +139,9 @@ Deferred below). They are therefore listed under Deferred, not here.
 - Arbitrary runtime classical bit arithmetic
 - Full OpenPulse `cal` / `defcalgrammar` waveform lowering (captured as opaque `DefcalStub`)
 - OpenQASM 2.0 compatibility mode and `IR -> OpenQASM` pretty-printing (planned v0.2)
+- `def` return values used inside larger expressions (`int x = f() + 1;`) — deferred `E006`
+- `def` with `creg`/`qreg`/array-reference arguments — deferred `E006` (Phase 2: arrays)
+- `extern` with quantum arguments — rejected `E006`/`E001` (no quantum ABI in CircuitIr)
 
 ### Specification parity
 

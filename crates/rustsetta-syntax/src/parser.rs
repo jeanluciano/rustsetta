@@ -8,9 +8,16 @@ pub fn parse_tokens(file_id: FileId, tokens: Vec<Token>) -> (Program, Vec<Syntax
     // Internal callers (the lexer) always append one, but `parse_tokens` is public,
     // so normalize the input here rather than panicking on a caller-supplied stream.
     let mut tokens = tokens;
-    if tokens.last().map(|t| !matches!(t.kind, TokenKind::Eof)).unwrap_or(true) {
+    if tokens
+        .last()
+        .map(|t| !matches!(t.kind, TokenKind::Eof))
+        .unwrap_or(true)
+    {
         let span = tokens.last().map(|t| t.span).unwrap_or_default();
-        tokens.push(Token { kind: TokenKind::Eof, span });
+        tokens.push(Token {
+            kind: TokenKind::Eof,
+            span,
+        });
     }
     let mut parser = Parser::new(file_id, tokens);
     let program = parser.parse_program();
@@ -108,10 +115,7 @@ impl Parser {
             _ => {
                 let found = self.peek();
                 self.errors.push(SyntaxError {
-                    message: format!(
-                        "expected identifier, found {}",
-                        found.kind.description()
-                    ),
+                    message: format!("expected identifier, found {}", found.kind.description()),
                     span: found.span,
                     hint: None,
                 });
@@ -212,7 +216,9 @@ impl Parser {
 
         if !ver_str.starts_with('3') {
             self.errors.push(SyntaxError {
-                message: format!("unsupported OpenQASM version '{ver_str}' (v0.1 targets OpenQASM 3.0)"),
+                message: format!(
+                    "unsupported OpenQASM version '{ver_str}' (v0.1 targets OpenQASM 3.0)"
+                ),
                 span: ver_tok.span,
                 hint: Some("Change the header to 'OPENQASM 3.0;'.".to_string()),
             });
@@ -238,7 +244,10 @@ impl Parser {
         loop {
             // `#pragma ...` and `@annotation ...` both lex to a single token
             // carrying the rest-of-line payload; skip them wholesale.
-            if matches!(self.peek_kind(), TokenKind::Pragma(_) | TokenKind::Annotation(_)) {
+            if matches!(
+                self.peek_kind(),
+                TokenKind::Pragma(_) | TokenKind::Annotation(_)
+            ) {
                 self.bump();
                 skipped = true;
                 continue;
@@ -305,7 +314,9 @@ impl Parser {
             TokenKind::Creg => self.parse_creg_decl(),
             TokenKind::While => self.parse_while_stmt(),
             TokenKind::Switch => self.parse_switch_stmt(),
-            TokenKind::Def => self.parse_unsupported_construct(),
+            TokenKind::Def => self.parse_def_stmt(),
+            TokenKind::Return => self.parse_return_stmt(),
+            TokenKind::Extern => self.parse_extern_stmt(),
             TokenKind::Ident(_) => {
                 if self.looks_like_assignment() {
                     self.parse_assign_stmt()
@@ -347,7 +358,21 @@ impl Parser {
                 idx += 1;
             }
         }
-        matches!(self.peek_nth_kind(idx), TokenKind::Assign)
+        matches!(
+            self.peek_nth_kind(idx),
+            TokenKind::Assign
+                | TokenKind::PlusEq
+                | TokenKind::MinusEq
+                | TokenKind::StarEq
+                | TokenKind::SlashEq
+                | TokenKind::PercentEq
+                | TokenKind::StarStarEq
+                | TokenKind::AmpEq
+                | TokenKind::PipeEq
+                | TokenKind::CaretEq
+                | TokenKind::ShlEq
+                | TokenKind::ShrEq
+        )
     }
 
     fn parse_include(&mut self) -> Result<Stmt, ()> {
@@ -550,9 +575,7 @@ impl Parser {
         }
 
         let mut qubits = Vec::new();
-        while !self.at_eof()
-            && !matches!(self.peek_kind(), TokenKind::LBrace | TokenKind::Arrow)
-        {
+        while !self.at_eof() && !matches!(self.peek_kind(), TokenKind::LBrace | TokenKind::Arrow) {
             qubits.push(self.parse_gate_operand()?);
             if self.eat(&TokenKind::Comma).is_none() {
                 break;
@@ -672,7 +695,9 @@ impl Parser {
 
         let name = self.expect_ident()?;
         let mut params = Vec::new();
+        let mut had_parens = false;
         if self.eat(&TokenKind::LParen).is_some() {
+            had_parens = true;
             if !matches!(self.peek_kind(), TokenKind::RParen) {
                 loop {
                     params.push(self.parse_expr()?);
@@ -685,6 +710,21 @@ impl Parser {
                 }
             }
             self.expect(&TokenKind::RParen)?;
+        }
+
+        // A `def` call with all arguments in parens and no qubit operands
+        // (`f(q[0]);`, `f();`) is a subroutine-call statement, not a gate call.
+        // Gate-style calls (`bellprep bp;`, `Ty(a) q, b;`) fall through to the
+        // existing qubit-operand loop below and are handled there.
+        if modifiers.is_empty() && had_parens && matches!(self.peek_kind(), TokenKind::Semi) {
+            let semi = self.expect(&TokenKind::Semi)?;
+            return Ok(Stmt::GateCall {
+                modifiers,
+                name,
+                params,
+                qubits: vec![],
+                span: start_span.merge(semi.span),
+            });
         }
 
         let mut qubits = Vec::new();
@@ -726,11 +766,45 @@ impl Parser {
 
     fn parse_assign_stmt(&mut self) -> Result<Stmt, ()> {
         let target = self.parse_indexed_target()?;
-        self.expect(&TokenKind::Assign)?;
-        let value = if self.eat(&TokenKind::Measure).is_some() {
-            AssignRhs::Measure(self.parse_gate_operand()?)
-        } else {
-            AssignRhs::Expr(self.parse_expr()?)
+        // `op=(EQUALS | CompoundAssignmentOperator)` — grammar assignmentStatement.
+        let op_tok = self.bump();
+        let value = match op_tok.kind {
+            TokenKind::Assign => {
+                // After `=`, the RHS is either `measure <operand>` or an expression.
+                if self.eat(&TokenKind::Measure).is_some() {
+                    AssignRhs::Measure(self.parse_gate_operand()?)
+                } else {
+                    AssignRhs::Expr(self.parse_expr()?)
+                }
+            }
+            op => {
+                let compound = match op {
+                    TokenKind::PlusEq => CompoundOp::Plus,
+                    TokenKind::MinusEq => CompoundOp::Minus,
+                    TokenKind::StarEq => CompoundOp::Star,
+                    TokenKind::SlashEq => CompoundOp::Slash,
+                    TokenKind::PercentEq => CompoundOp::Percent,
+                    TokenKind::StarStarEq => CompoundOp::Pow,
+                    TokenKind::AmpEq => CompoundOp::BitAnd,
+                    TokenKind::PipeEq => CompoundOp::BitOr,
+                    TokenKind::CaretEq => CompoundOp::BitXor,
+                    TokenKind::ShlEq => CompoundOp::Shl,
+                    TokenKind::ShrEq => CompoundOp::Shr,
+                    _ => {
+                        let found = self.peek();
+                        self.errors.push(SyntaxError {
+                            message: format!(
+                                "expected '=', found {}",
+                                found.kind.description()
+                            ),
+                            span: found.span,
+                            hint: None,
+                        });
+                        return Err(());
+                    }
+                };
+                AssignRhs::Compound(compound, Box::new(self.parse_expr()?))
+            }
         };
         let semi = self.expect(&TokenKind::Semi)?;
         Ok(Stmt::Assign {
@@ -794,7 +868,7 @@ impl Parser {
 
     fn parse_box_stmt(&mut self) -> Result<Stmt, ()> {
         let kw = self.bump(); // box
-        // Optional designator: `box [N] { ... }` — parsed and discarded.
+                              // Optional designator: `box [N] { ... }` — parsed and discarded.
         let label = if self.eat(&TokenKind::LBracket).is_some() {
             let expr = self.parse_expr()?;
             self.expect(&TokenKind::RBracket)?;
@@ -839,7 +913,11 @@ impl Parser {
             designator,
             span: ty_span,
         };
-        Ok(Stmt::QuantumDecl { ty, name, span: ty_span })
+        Ok(Stmt::QuantumDecl {
+            ty,
+            name,
+            span: ty_span,
+        })
     }
 
     fn parse_creg_decl(&mut self) -> Result<Stmt, ()> {
@@ -1046,6 +1124,188 @@ impl Parser {
         })
     }
 
+    fn parse_def_param(&mut self) -> Result<DefParameter, ()> {
+        let start = self.peek().span;
+        let ty = match self.peek_kind().clone() {
+            TokenKind::Qubit => DefParameterType::Qubit(self.parse_type_spec()?),
+            TokenKind::Bit
+            | TokenKind::Int
+            | TokenKind::Uint
+            | TokenKind::Float
+            | TokenKind::Bool
+            | TokenKind::Angle
+            | TokenKind::DurationKw
+            | TokenKind::Complex => DefParameterType::Scalar(self.parse_type_spec()?),
+            TokenKind::Creg | TokenKind::Qreg => {
+                // `(CREG | QREG) Identifier designator?`: the register name is the
+                // parameter's own name (there is no separate parameter name here).
+                self.bump();
+                let reg = self.expect_ident()?;
+                let mut end_span = reg.span;
+                if self.eat(&TokenKind::LBracket).is_some() {
+                    let _ = self.parse_expr()?;
+                    let rbrack = self.expect(&TokenKind::RBracket)?;
+                    end_span = rbrack.span;
+                }
+                return Ok(DefParameter {
+                    ty: DefParameterType::CregLike {
+                        name: reg.clone(),
+                        span: reg.span,
+                    },
+                    name: reg,
+                    span: start.merge(end_span),
+                });
+            }
+            _ => {
+                // arrayReferenceType (readonly/mutable array[...]) — Phase 2. The
+                // current lexer has no `readonly`/`mutable`/`array` keywords, so this
+                // arm is effectively unreachable in Phase 1; it exists so the parser
+                // degrades gracefully instead of mis-parsing. Lowering rejects it.
+                let ident = self.expect_ident()?;
+                DefParameterType::CregLike {
+                    span: ident.span,
+                    name: ident,
+                }
+            }
+        };
+        let ident = self.expect_ident()?; // the parameter's own name
+        let span = start.merge(ident.span);
+        Ok(DefParameter { ty, name: ident, span })
+    }
+
+    fn parse_return_stmt(&mut self) -> Result<Stmt, ()> {
+        let kw = self.bump(); // return
+        let value = if matches!(self.peek_kind(), TokenKind::Semi) {
+            None // bare `return;`
+        } else if self.eat(&TokenKind::Measure).is_some() {
+            Some(ReturnExpr::Measure(self.parse_gate_operand()?))
+        } else {
+            // `expression | quantumCallExpression`: parse_expr handles both once
+            // parse_prefix_expr produces Expr::QuantumCall (Step 3f). A gate call in
+            // return position (`return h q;`) arrives as Expr::QuantumCall inside
+            // ReturnExpr::Expr; lowering defers it (Step 6c).
+            Some(ReturnExpr::Expr(self.parse_expr()?))
+        };
+        let semi = self.expect(&TokenKind::Semi)?;
+        Ok(Stmt::Return {
+            value,
+            span: kw.span.merge(semi.span),
+        })
+    }
+
+    fn parse_extern_stmt(&mut self) -> Result<Stmt, ()> {
+        let kw = self.bump(); // extern
+        let name = self.expect_ident()?;
+        self.expect(&TokenKind::LParen)?;
+
+        let mut args = Vec::new();
+        if !matches!(self.peek_kind(), TokenKind::RParen) {
+            loop {
+                args.push(self.parse_extern_arg()?);
+                if self.eat(&TokenKind::Comma).is_none() {
+                    break;
+                }
+                if matches!(self.peek_kind(), TokenKind::RParen) {
+                    break;
+                }
+            }
+        }
+        self.expect(&TokenKind::RParen)?;
+
+        let return_type = if self.eat(&TokenKind::Arrow).is_some() {
+            Some(self.parse_type_spec()?)
+        } else {
+            None
+        };
+        let semi = self.expect(&TokenKind::Semi)?;
+        Ok(Stmt::Extern {
+            name,
+            args,
+            return_type,
+            span: kw.span.merge(semi.span),
+        })
+    }
+
+    fn parse_extern_arg(&mut self) -> Result<ExternArgument, ()> {
+        let start = self.peek().span;
+        match self.peek_kind().clone() {
+            TokenKind::Bit
+            | TokenKind::Int
+            | TokenKind::Uint
+            | TokenKind::Float
+            | TokenKind::Angle
+            | TokenKind::Bool
+            | TokenKind::DurationKw
+            | TokenKind::Complex => {
+                let ty = self.parse_type_spec()?;
+                // Leniency: the vendored grammar has no param name for extern args,
+                // but a trailing identifier is harmless and matches how users write
+                // them. Consume and discard it if present.
+                if matches!(self.peek_kind(), TokenKind::Ident(_)) {
+                    let _ = self.expect_ident()?;
+                }
+                Ok(ExternArgument::Scalar(ty))
+            }
+            TokenKind::Creg => {
+                self.bump();
+                let name = if matches!(self.peek_kind(), TokenKind::Ident(_)) {
+                    Some(self.expect_ident()?)
+                } else {
+                    None
+                };
+                if self.eat(&TokenKind::LBracket).is_some() {
+                    let _ = self.parse_expr()?;
+                    self.expect(&TokenKind::RBracket)?;
+                }
+                Ok(ExternArgument::Creg { name, span: start })
+            }
+            _ => {
+                // arrayReferenceType — Phase 2. Unreachable with the current lexer
+                // (no `readonly`/`mutable`/`array` keywords); keep for graceful
+                // degradation. Lowering rejects it.
+                Ok(ExternArgument::ArrayRef { span: start })
+            }
+        }
+    }
+
+    fn parse_def_stmt(&mut self) -> Result<Stmt, ()> {
+        let keyword = self.bump();
+        let name = self.expect_ident()?;
+        self.expect(&TokenKind::LParen)?;
+
+        let mut params = Vec::new();
+
+        if !matches!(self.peek_kind(), TokenKind::RParen) {
+            loop {
+                params.push(self.parse_def_param()?);
+                if self.eat(&TokenKind::Comma).is_none() {
+                    break;
+                }
+                if matches!(self.peek_kind(), TokenKind::RParen) {
+                    break;
+                }
+            }
+        }
+
+        self.expect(&TokenKind::RParen)?;
+
+        let return_type = if self.eat(&TokenKind::Arrow).is_some() {
+            Some(self.parse_type_spec()?)
+        } else {
+            None
+        };
+
+        let (body, end_span) = self.parse_braced_block()?;
+
+        Ok(Stmt::Def {
+            name,
+            params,
+            return_type,
+            body,
+            span: keyword.span.merge(end_span),
+        })
+    }
+
     fn parse_unsupported_construct(&mut self) -> Result<Stmt, ()> {
         let start = self.bump();
         let name = start.kind.description().trim_matches('\'').to_string();
@@ -1099,10 +1359,7 @@ impl Parser {
         match self.peek_kind().clone() {
             TokenKind::HardwareQubit(id) => {
                 let tok = self.bump();
-                Ok(GateOperand::Hardware {
-                    id,
-                    span: tok.span,
-                })
+                Ok(GateOperand::Hardware { id, span: tok.span })
             }
             TokenKind::Ident(_) => {
                 let target = self.parse_indexed_target()?;
@@ -1115,10 +1372,7 @@ impl Parser {
             _ => {
                 let found = self.peek();
                 self.errors.push(SyntaxError {
-                    message: format!(
-                        "expected qubit operand, found {}",
-                        found.kind.description()
-                    ),
+                    message: format!("expected qubit operand, found {}", found.kind.description()),
                     span: found.span,
                     hint: None,
                 });
@@ -1360,8 +1614,13 @@ impl Parser {
                     name,
                     span: tok.span,
                 };
+
+                // Optional `(args)` — present for `rz(pi/2)`, `f(x)`, `fn(q)`, `f()`.
+                let mut args = Vec::new();
+                let mut span_end = ident.span;
+                let mut had_parens = false;
                 if self.eat(&TokenKind::LParen).is_some() {
-                    let mut args = Vec::new();
+                    had_parens = true;
                     if !matches!(self.peek_kind(), TokenKind::RParen) {
                         loop {
                             args.push(self.parse_expr_bp(0)?);
@@ -1374,18 +1633,48 @@ impl Parser {
                         }
                     }
                     let rparen = self.expect(&TokenKind::RParen)?;
-                    let span = ident.span.merge(rparen.span);
+                    span_end = span_end.merge(rparen.span);
+                }
+
+                // If a gate operand follows (identifier or `$N` hardware qubit), this is a
+                // `quantumCallExpression` (`h q`, `rz(pi/2) q`, `cx $0, $1`). No valid infix
+                // operator in OpenQASM 3.0 starts with an identifier or `$N`, so this
+                // lookahead never mis-fires on ordinary expressions.
+                if matches!(self.peek_kind(), TokenKind::Ident(_) | TokenKind::HardwareQubit(_)) {
+                    let mut qubits = Vec::new();
+                    loop {
+                        qubits.push(self.parse_gate_operand()?);
+                        if self.eat(&TokenKind::Comma).is_none() {
+                            break;
+                        }
+                    }
+                    let span = span_end.merge(qubits.last().unwrap().span());
+                    return Ok(Expr::QuantumCall {
+                        name: ident,
+                        args,
+                        qubits,
+                        span,
+                    });
+                }
+
+                if args.is_empty() && !had_parens {
+                    Ok(Expr::Ident(ident))
+                } else {
                     Ok(Expr::Call {
                         callee: ident,
                         args,
-                        span,
+                        span: span_end,
                     })
-                } else {
-                    Ok(Expr::Ident(ident))
                 }
             }
-            TokenKind::Int | TokenKind::Uint | TokenKind::Float | TokenKind::Angle
-            | TokenKind::Bool | TokenKind::Bit | TokenKind::DurationKw | TokenKind::Complex => {
+            TokenKind::Int
+            | TokenKind::Uint
+            | TokenKind::Float
+            | TokenKind::Angle
+            | TokenKind::Bool
+            | TokenKind::Bit
+            | TokenKind::DurationKw
+            | TokenKind::Complex => {
                 let ty = self.parse_type_spec()?; // consumes the optional [designator]
                 self.expect(&TokenKind::LParen)?;
                 let operand = self.parse_expr()?;
@@ -1401,10 +1690,7 @@ impl Parser {
             }
             _ => {
                 self.errors.push(SyntaxError {
-                    message: format!(
-                        "expected expression, found {}",
-                        tok.kind.description()
-                    ),
+                    message: format!("expected expression, found {}", tok.kind.description()),
                     span: tok.span,
                     hint: None,
                 });

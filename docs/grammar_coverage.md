@@ -20,7 +20,7 @@ Status legend: `supported` = parses and lowers to an IR node the emitters consum
 | `endStatement` | ir-supported | `rustsetta-syntax/src/parser.rs:parse_stmt (End -> End)` |
 | `forStatement` | supported | `rustsetta-syntax/src/parser.rs:parse_for_stmt` |
 | `ifStatement` | supported | `rustsetta-syntax/src/parser.rs:parse_if_stmt` |
-| `returnStatement` | deferred-with-diagnostic | `rustsetta-syntax/src/parser.rs:parse_stmt (Def -> Unsupported)` |
+| `returnStatement` | supported | `rustsetta-syntax/src/parser.rs:parse_return_stmt` |
 | `whileStatement` | ir-supported | `rustsetta-syntax/src/parser.rs:parse_while_stmt` |
 | `switchStatement` | ir-supported | `rustsetta-syntax/src/parser.rs:parse_switch_stmt` |
 | `switchCaseItem` | ir-supported | `rustsetta-syntax/src/parser.rs:parse_switch_stmt` |
@@ -37,8 +37,8 @@ Status legend: `supported` = parses and lowers to an IR node the emitters consum
 | `ioDeclarationStatement` | ir-supported | `rustsetta-syntax/src/parser.rs:parse_stmt (Output -> OutputDecl)` |
 | `oldStyleDeclarationStatement` | ir-supported | `rustsetta-syntax/src/parser.rs:parse_stmt (qreg/creg desugar)` |
 | `quantumDeclarationStatement` | supported | `rustsetta-syntax/src/parser.rs:parse_quantum_decl` |
-| `defStatement` | deferred-with-diagnostic | `rustsetta-syntax/src/parser.rs:parse_stmt (Def -> Unsupported)` |
-| `externStatement` | not-implemented | `no extern handler (E001)` |
+| `defStatement` | supported | `rustsetta-syntax/src/parser.rs:parse_def_stmt` |
+| `externStatement` | supported | `rustsetta-syntax/src/parser.rs:parse_extern_stmt` |
 | `gateStatement` | supported | `rustsetta-syntax/src/parser.rs:parse_gate_decl` |
 | `assignmentStatement` | supported | `rustsetta-syntax/src/parser.rs:parse_assign_stmt (const subset)` |
 | `expressionStatement` | supported | `rustsetta-syntax/src/parser.rs:parse_expr` |
@@ -48,13 +48,13 @@ Status legend: `supported` = parses and lowers to an IR node the emitters consum
 | `aliasExpression` | supported | `rustsetta-syntax/src/parser.rs:parse_alias_decl` |
 | `declarationExpression` | supported | `rustsetta-syntax/src/parser.rs:parse_classical_decl` |
 | `measureExpression` | supported | `rustsetta-syntax/src/parser.rs:parse_measure_stmt` |
-| `quantumCallExpression` | not-implemented | `no quantum-call-as-expression handler` |
+| `quantumCallExpression` | supported | `rustsetta-syntax/src/parser.rs:parse_prefix_expr` |
 | `rangeExpression` | supported | `rustsetta-syntax/src/parser.rs:parse_range_after_lbracket` |
 | `setExpression` | supported | `rustsetta-syntax/src/parser.rs:parse_discrete_set` |
 | `arrayLiteral` | not-implemented | `no array literal handler (E001)` |
 | `indexOperator` | supported | `rustsetta-syntax/src/parser.rs:parse_index_item_until_rbracket` |
 | `indexedIdentifier` | supported | `rustsetta-syntax/src/parser.rs:parse_indexed_target` |
-| `returnSignature` | deferred-with-diagnostic | `rustsetta-syntax/src/parser.rs:parse_stmt (Def -> Unsupported)` |
+| `returnSignature` | supported | `rustsetta-syntax/src/parser.rs:parse_def_stmt` |
 | `gateModifier` | supported | `rustsetta-syntax/src/parser.rs:parse_modified_call_or_gphase` |
 | `scalarType` | supported | `rustsetta-syntax/src/parser.rs:parse_type_spec` |
 | `qubitType` | supported | `rustsetta-syntax/src/parser.rs:parse_type_spec` |
@@ -65,21 +65,21 @@ Status legend: `supported` = parses and lowers to an IR node the emitters consum
 | `defcalArgumentDefinition` | supported | `rustsetta-syntax/src/parser.rs:parse_defcal_stub` |
 | `defcalOperand` | supported | `rustsetta-syntax/src/parser.rs:parse_defcal_stub` |
 | `gateOperand` | supported | `rustsetta-syntax/src/parser.rs:parse_gate_operand` |
-| `externArgument` | not-implemented | `no extern handler (E001)` |
-| `argumentDefinition` | deferred-with-diagnostic | `rustsetta-syntax/src/parser.rs:parse_stmt (Def -> Unsupported)` |
-| `argumentDefinitionList` | deferred-with-diagnostic | `rustsetta-syntax/src/parser.rs:parse_stmt (Def -> Unsupported)` |
+| `externArgument` | supported | `rustsetta-syntax/src/parser.rs:parse_extern_arg` |
+| `argumentDefinition` | supported | `rustsetta-syntax/src/parser.rs:parse_def_param` |
+| `argumentDefinitionList` | supported | `rustsetta-syntax/src/parser.rs:parse_def_stmt` |
 | `defcalArgumentDefinitionList` | supported | `rustsetta-syntax/src/parser.rs:parse_defcal_stub` |
 | `defcalOperandList` | supported | `rustsetta-syntax/src/parser.rs:parse_defcal_stub` |
 | `expressionList` | supported | `rustsetta-syntax/src/parser.rs:parse_modified_call_or_gphase` |
 | `identifierList` | supported | `rustsetta-syntax/src/parser.rs:parse_gate_decl` |
 | `gateOperandList` | supported | `rustsetta-syntax/src/parser.rs:parse_modified_call_or_gphase` |
-| `externArgumentList` | not-implemented | `no extern handler (E001)` |
+| `externArgumentList` | supported | `rustsetta-syntax/src/parser.rs:parse_extern_stmt` |
 
 ## Summary
 
-- **42/68** rules supported
+- **51/68** rules supported
 - **0/68** rules partially supported
 - **10/68** rules ir-supported
-- **7/68** rules deferred with an explicit diagnostic
-- **9/68** rules not implemented
+- **2/68** rules deferred with an explicit diagnostic
+- **5/68** rules not implemented
 

@@ -35,6 +35,7 @@ human-readable companion to two machine-checkable artifacts:
 | **Indexing & aliases** | `q[i]`, `q[a:b]`, `q[a:step:b]`, `q[{0, 2}]`, `q1 ++ q2`, `let alias = ...;` |
 | **Expressions** | arithmetic, comparisons, bitwise ops, compound boolean conditions `&&`/`||`/`!`, relational comparisons `<`/`<=`/`>`/`>=` over measured bits, `pi`/`π`, `tau`/`τ`, `euler`/`ℇ`, `sin`/`cos`/`tan`/`asin`/`acos`/`atan`/`exp`/`ln`/`sqrt` |
 | **Gates & broadcasts** | stdgates, user-defined `gate name(params) qubits { ... }`, register broadcasting, unknown hardware gates |
+| **Subroutines** | `def f(params) -> T { ... }` with scope-isolated inlining, `return expr;` / `return measure q;`, `extern f(types);` declarations (calls pass through as opaque gates, rejected by emitters per policy D8), `quantumCallExpression` (`h q`, `rz(pi/2) q`) |
 | **Modifiers & phase** | `inv @`, `pow(k) @`, `ctrl @`, `ctrl(n) @`, `negctrl @`, `negctrl(n) @`, `gphase(theta);` |
 | **Non-unitary & timing** | `c = measure q;`, `measure q -> c;`, `reset q;`, `barrier [qubit...];`, `delay[100ns] q;`, `delay[50dt] q;` |
 | **Control flow** | compile-time `for <type> i in [a:b]` / `[a:s:b]` / `{...}`, real-time `if (cond) { ... } else { ... }`, `end;`, `nop`, `box { ... }`, `output <type> <name>;`, `#pragma`/`@annotation` directives, `qreg`/`creg` desugaring, `defcal` stubs |
@@ -64,6 +65,9 @@ mis-compiled:
 - Arbitrary runtime classical bit arithmetic
 - Full OpenPulse `cal` / `defcalgrammar` waveform lowering (captured as opaque `DefcalStub`)
 - OpenQASM 2.0 compatibility mode and `IR -> OpenQASM` pretty-printing (planned v0.2)
+- `def` return values used inside larger expressions (`int x = f() + 1;`) — deferred `E006`
+- `def` with `creg`/`qreg`/array-reference arguments — deferred `E006` (Phase 2: arrays)
+- `extern` with quantum arguments — rejected `E006`/`E001` (no quantum ABI in CircuitIr)
 
 ## Not implemented
 
@@ -71,7 +75,7 @@ No handler exists; the parser reports a syntax error (`E001`). These are the
 grammar rules with no rustsetta counterpart (see `docs/grammar_coverage.md`):
 
 `array` types (`array[T, n]`, `readonly`/`mutable`, `#dim=`), `durationof`, `stretch`,
-`extern`, `return`, `cal` blocks, `defcalgrammar`.
+`cal` blocks, `defcalgrammar`.
 
 ## Known divergences from the spec
 
@@ -128,14 +132,33 @@ moment. Verified unitarily exact against `p(γ)⊗I · ctrl@U(θ,φ,λ)` in
 
 | Status | Count | Examples |
 |---|---|---|
-| `compiles` | 6 | `inverseqft1`, `inverseqft2`, `qft`, `qpt`, `rb`, `teleport` |
-| `deferred` | 13 | use `def`/`extern`/`while`/arrays/`stretch`/`box` |
-| `error` | 2 | `alignment` (uses `stretch`), `cphase` (redefines `cphase` with a different signature) |
+| `compiles` | 11 | `gateteleport`, `inverseqft1`, `inverseqft2`, `qec`, `qft`, `qpt`, `rb`, `rus`, `teleport`, `varteleport`, `vqe` |
+| `deferred` | 5 | `adder`, `arrays`, `dd`, `defcal`, `t1` (use arrays/`stretch`/`box`/defcal grammar) |
+| `error` | 5 | `alignment` (uses `stretch`), `cphase` (redefines `cphase` with a different signature), `ipe`, `msd` (upstream defect), `scqec` |
 
 **Upstream example defect — `cphase.qasm`.** The vendored `cphase.qasm` example fails
 with `[E004] unbound qubit register or alias 'q'` because it omits `qubit[2] q;` before
 `cphase(π / 2) q[0], q[1];`. This is a verified defect in the upstream
 `openqasm/openqasm` specification example, not a rustsetta bug: the example redefines
 `cphase` with a non-standard signature *and* never declares the qubit register it uses.
+
+**Upstream example defect — `msd.qasm`.** The vendored `msd.qasm` example fails with
+`[E003] qubit index 3 out of bounds for register of length 3` because `distill` declares
+`qubit[3] scratch` (valid indices 0–2) but executes `cz scratch[3], scratch[2];`. This is
+a verified defect in the upstream `openqasm/openqasm` specification example (the vendored
+copy is byte-identical to the official one), not a rustsetta bug: the reference parser
+accepts it syntactically (it performs no index-bounds checking), while rustsetta's
+semantic validation correctly rejects the out-of-bounds index.
+
+Even with the index defect patched, `msd.qasm` would still fail on a second pre-existing
+limitation: `distill` computes `success = ~(bool(checks[0]) | bool(checks[1]) |
+bool(checks[2]));` where `checks = measure scratch`. The RHS involves measured bits
+(`ClbitRead`), but the scalar-target assignment path (`bool success;`) uses
+`eval_const_val`, which rejects runtime classical values with `[E006] classical bit is
+not a compile-time constant`. This is the D2 (const-subset) design: scalar targets can
+only be assigned compile-time constants, not measurement results. The same limitation
+blocks `bit`-target assignment from measured bits (`[E006] runtime classical assignment
+requires a measurement source`). Both are pre-existing (present at `72aa99c`) and land
+with the Phase 3 runtime evaluator.
 
 The snapshot is committed so CI can diff coverage over time; it does not assert success.

@@ -25,7 +25,7 @@
   },
   "gateteleport.qasm": {
     "reference_parses": true,
-    "rustsetta": "deferred"
+    "rustsetta": "compiles"
   },
   "inverseqft1.qasm": {
     "reference_parses": true,
@@ -37,15 +37,15 @@
   },
   "ipe.qasm": {
     "reference_parses": true,
-    "rustsetta": "deferred"
+    "rustsetta": "error"
   },
   "msd.qasm": {
     "reference_parses": true,
-    "rustsetta": "deferred"
+    "rustsetta": "error"
   },
   "qec.qasm": {
     "reference_parses": true,
-    "rustsetta": "deferred"
+    "rustsetta": "compiles"
   },
   "qft.qasm": {
     "reference_parses": true,
@@ -61,11 +61,11 @@
   },
   "rus.qasm": {
     "reference_parses": true,
-    "rustsetta": "deferred"
+    "rustsetta": "compiles"
   },
   "scqec.qasm": {
     "reference_parses": true,
-    "rustsetta": "deferred"
+    "rustsetta": "error"
   },
   "t1.qasm": {
     "reference_parses": true,
@@ -77,10 +77,10 @@
   },
   "varteleport.qasm": {
     "reference_parses": true,
-    "rustsetta": "deferred"
+    "rustsetta": "compiles"
   },
   "vqe.qasm": {
     "reference_parses": true,
-    "rustsetta": "deferred"
+    "rustsetta": "compiles"
   }
 }

@@ -3,8 +3,9 @@ use crate::ir::*;
 use crate::validate::validate_circuit;
 use crate::scalar_kernel::{eval_cast, ScalarCastTarget, ScalarError, ScalarVal};
 use rustsetta_syntax::ast::{
-    self, AssignRhs, BinaryOp, ClassicalInit, Expr, ForIterable, GateOperand, Ident, IndexItem,
-    IndexedTarget, ModifierKind, ModifierNode, RangeExpr, ScalarType, Stmt, TypeSpec, UnaryOp,
+    self, AssignRhs, BinaryOp, ClassicalInit, CompoundOp, Expr, ForIterable, GateOperand, Ident,
+    IndexItem, IndexedTarget, ModifierKind, ModifierNode, RangeExpr, ScalarType, Stmt, TypeSpec,
+    UnaryOp,
 };
 use rustsetta_syntax::{parse_qasm3_source, ParsedSource, SourceMap, SourceSpan};
 use std::collections::{HashMap, HashSet};
@@ -31,6 +32,23 @@ struct UserGateDecl {
     params: Vec<String>,
     qubits: Vec<String>,
     body: Vec<Stmt>,
+}
+
+#[derive(Debug, Clone)]
+struct UserDefDecl {
+    /// Single ordered parameter list (def calls pass args positionally).
+    params: Vec<ast::DefParameter>,
+    return_type: Option<ast::TypeSpec>,
+    body: Vec<ast::Stmt>,
+}
+
+/// The value a `def` returns, consumed by the decl/assign RHS interception.
+#[derive(Debug, Clone)]
+enum ReturnBinding {
+    /// `return measure q;` — the measured clbits (Measure already emitted).
+    Clbit(Vec<ClbitId>),
+    /// `return <expr>;` — a folded compile-time value.
+    Const(ConstVal),
 }
 
 pub fn compile_qasm3(source: &str) -> Result<CircuitIr, Vec<Diagnostic>> {
@@ -135,9 +153,16 @@ struct Lowerer<'a> {
     /// Declared atomic gate signatures `(num_params, num_qubits)` (`U` is always built-in).
     declared_atomic_gates: HashMap<String, Option<(usize, usize)>>,
     user_gates: HashMap<String, UserGateDecl>,
+    user_defs: HashMap<String, UserDefDecl>,
     call_stack: Vec<String>,
+    /// Return value of the most recently inlined `def` call, set by
+    /// `inline_def_call` and consumed by the decl/assign RHS interception.
+    last_def_return: Option<ReturnBinding>,
     total_emitted_instructions: usize,
     in_gate_body: bool,
+    /// True while lowering a `def` body. Permits measure/if/while/switch/return and
+    /// local `bit` declarations; forbids local `qubit` declarations and `input`.
+    in_def_body: bool,
     /// Nesting depth of classical control-flow loops (`while`/`switch`/`for`).
     /// `break`/`continue` use this to distinguish "outside a loop" from
     /// "inside a loop but not representable in the IR".
@@ -168,9 +193,12 @@ impl<'a> Lowerer<'a> {
             input_names: HashSet::new(),
             declared_atomic_gates,
             user_gates: HashMap::new(),
+            user_defs: HashMap::new(),
             call_stack: Vec::new(),
+            last_def_return: None,
             total_emitted_instructions: 0,
             in_gate_body: false,
+            in_def_body: false,
             loop_depth: 0,
         }
     }
@@ -236,10 +264,10 @@ impl<'a> Lowerer<'a> {
             Stmt::Include { .. } => Ok(()),
 
             Stmt::QuantumDecl { ty, name, span } => {
-                if self.in_gate_body {
+                if self.in_gate_body || self.in_def_body {
                     return Err(self.err(
                         "E006",
-                        "cannot declare qubits inside a 'gate' definition",
+                        "cannot declare qubits inside a 'def' or 'gate' definition",
                         *span,
                         None,
                     ));
@@ -292,7 +320,7 @@ impl<'a> Lowerer<'a> {
             } => self.lower_classical_decl(*is_const, ty, name, init.as_ref(), *span, out),
 
             Stmt::InputDecl { ty, name, span } => {
-                if self.in_gate_body {
+                if self.in_gate_body || self.in_def_body {
                     return Err(self.err(
                         "E006",
                         "'input' declarations are only valid at global scope",
@@ -372,6 +400,95 @@ impl<'a> Lowerer<'a> {
                         },
                     );
                 }
+                Ok(())
+            }
+
+            Stmt::Def {
+                name,
+                params,
+                return_type,
+                body,
+                ..
+            } => {
+                // Reject redefining a standard gate name with a different signature.
+                if let Some((exp_params, _exp_targets)) = atomic_stdgate_arity(&name.name) {
+                    if params.len() != exp_params {
+                        return Err(self.err(
+                            "E004",
+                            format!(
+                                "def '{}' redefines the standard gate '{}' with a different signature",
+                                name.name, name.name
+                            ),
+                            name.span,
+                            Some("Rename the def or match the standard library signature.".into()),
+                        ));
+                    }
+                }
+                self.user_defs.insert(
+                    name.name.clone(),
+                    UserDefDecl {
+                        params: params.clone(),
+                        return_type: return_type.clone(),
+                        body: body.clone(),
+                    },
+                );
+                Ok(())
+            }
+
+            Stmt::Return { value, span } => {
+                if !self.in_def_body && !self.in_gate_body {
+                    return Err(self.err(
+                        "E006",
+                        "'return' outside a 'def' subroutine",
+                        *span,
+                        None,
+                    ));
+                }
+                // The returned value is consumed by inline_def_call during the AST walk
+                // (Step 6c), not here. This arm only handles `return` statements that reach
+                // the generic lowerer (e.g. nested inside control flow within a def body),
+                // emitting the __return__ sentinel so the inliner can truncate there.
+                let _ = value;
+                self.push_instr(
+                    out,
+                    Instruction::Gate {
+                        name: "__return__".to_string(),
+                        params: vec![],
+                        qubits: vec![],
+                        modifiers: GateModifiers::default(),
+                        span: *span,
+                    },
+                    *span,
+                )
+            }
+
+            Stmt::Extern { name, args, .. } => {
+                // Reject extern with a quantum argument (CircuitIr has no quantum ABI).
+                // (Unreachable from the parser today — `qubit` is not in parse_extern_arg's
+                // scalar list — but keep the guard for grammar completeness.)
+                for arg in args {
+                    if let ast::ExternArgument::Scalar(ty) = arg {
+                        if ty.scalar == ast::ScalarType::Qubit {
+                            return Err(self.err(
+                                "E006",
+                                "extern declarations cannot take quantum arguments",
+                                ty.span,
+                                None,
+                            ));
+                        }
+                    }
+                    if let ast::ExternArgument::ArrayRef { span } = arg {
+                        return Err(self.err(
+                            "E006",
+                            "extern array-reference arguments are deferred (Phase 2: arrays)",
+                            *span,
+                            None,
+                        ));
+                    }
+                }
+                // Register as an opaque gate with unknown arity (None); calls pass through
+                // as Instruction::Gate and are rejected by emitters per policy D8.
+                self.declared_atomic_gates.insert(name.name.clone(), None);
                 Ok(())
             }
 
@@ -468,6 +585,34 @@ impl<'a> Lowerer<'a> {
                     self.emit_measurements(&qs, Some(&cs), *span, out)
                 }
                 AssignRhs::Expr(expr) => {
+                    // A top-level `Expr::Call` naming a `def` subroutine is routed through
+                    // lower_gate_call (the def arm inlines the body and sets
+                    // `last_def_return`); the binding is folded into the target below.
+                    if let Expr::Call { callee, args, .. } = expr {
+                        if self.user_defs.contains_key(&callee.name) {
+                            self.lower_gate_call(&[], callee, args, &[], *span, out)?;
+                            let binding = self.last_def_return.take();
+                            if let Some(b) = binding {
+                                return self.fold_def_return_to_assign_target(target, b, *span);
+                            }
+                            return Ok(());
+                        }
+                        // An `extern` declaration call passes through as an opaque
+                        // gate instruction (policy D8: emitters reject it by name).
+                        // Its return value has no compile-time representation, so a
+                        // scalar target is bound to the type's zero value.
+                        if matches!(
+                            self.declared_atomic_gates.get(&callee.name),
+                            Some(None)
+                        ) {
+                            self.lower_gate_call(&[], callee, args, &[], *span, out)?;
+                            if !self.clbit_env.contains_key(&target.name.name) {
+                                self.const_env
+                                    .insert(target.name.name.clone(), ConstVal::Int(0));
+                            }
+                            return Ok(());
+                        }
+                    }
                     if self.clbit_env.contains_key(&target.name.name) {
                         // Bit-target assignment (const subset): fold the value
                         // into `clbit_const_env` over the selected wires.
@@ -541,6 +686,170 @@ impl<'a> Lowerer<'a> {
                         let val = self.eval_const_val(expr)?;
                         let f = val.as_f64();
                         self.const_env.insert(target.name.name.clone(), val);
+                        if let Some(f) = f {
+                            self.param_env
+                                .insert(target.name.name.clone(), ParamExpr::Const(f));
+                        }
+                        Ok(())
+                    }
+                }
+
+                AssignRhs::Compound(op, rhs) => {
+                    // Augmented assignment: fold `target op= rhs` at compile time
+                    // (const subset D2). Runtime-bit operands defer.
+                    if self.clbit_env.contains_key(&target.name.name) {
+                        // Bit target: only constant RHS folds; runtime reads defer.
+                        let wires = self.resolve_clbit_target(target)?;
+                        let rhs_val = self.eval_runtime_value(rhs)?;
+                        match rhs_val {
+                            ConstVal::ClbitRead(_) | ConstVal::ClbitSliceRead { .. } => {
+                                Err(self.err(
+                                    "E006",
+                                    "compound assignment with a runtime measurement source is deferred",
+                                    *span,
+                                    Some("Use 'c = measure q;' to copy measurement results.".into()),
+                                ))
+                            }
+                            other => {
+                                let cur = self.eval_runtime_value(&Expr::Ident(target.name.clone()))?;
+                                match (cur, other) {
+                                    (ConstVal::Int(a), ConstVal::Int(b)) => {
+                                        let r = apply_compound_i64(*op, a, b).ok_or_else(|| {
+                                            self.err("E006", "integer compound-assignment overflow", *span, None)
+                                        })?;
+                                        let bits = r as u64;
+                                        for (idx, w) in wires.iter().enumerate() {
+                                            let bit = ((bits >> idx) & 1) != 0;
+                                            self.clbit_const_env.insert(*w, bit);
+                                        }
+                                        Ok(())
+                                    }
+                                    (ConstVal::Bool(a), ConstVal::Bool(b)) => {
+                                        if wires.len() != 1 {
+                                            return Err(self.err(
+                                                "E004",
+                                                "boolean compound assignment requires a single-bit target",
+                                                *span,
+                                                None,
+                                            ));
+                                        }
+                                        let r = apply_compound_bool(*op, a, b);
+                                        self.clbit_const_env.insert(wires[0], r);
+                                        Ok(())
+                                    }
+                                    (ConstVal::Bit(a), ConstVal::Bit(b)) => {
+                                        if wires.len() != 1 {
+                                            return Err(self.err(
+                                                "E004",
+                                                "bit compound assignment requires a single-bit target",
+                                                *span,
+                                                None,
+                                            ));
+                                        }
+                                        let r = apply_compound_bool(*op, a, b);
+                                        self.clbit_const_env.insert(wires[0], r);
+                                        Ok(())
+                                    }
+                                    (ConstVal::Int(a), ConstVal::Bool(b)) => {
+                                        let r = apply_compound_i64(*op, a, i64::from(b)).ok_or_else(|| {
+                                            self.err("E006", "integer compound-assignment overflow", *span, None)
+                                        })?;
+                                        let bits = r as u64;
+                                        for (idx, w) in wires.iter().enumerate() {
+                                            let bit = ((bits >> idx) & 1) != 0;
+                                            self.clbit_const_env.insert(*w, bit);
+                                        }
+                                        Ok(())
+                                    }
+                                    (ConstVal::Bit(a), ConstVal::Int(b)) => {
+                                        let r = apply_compound_bool(*op, a, b != 0);
+                                        if wires.len() != 1 {
+                                            return Err(self.err(
+                                                "E004",
+                                                "bit compound assignment requires a single-bit target",
+                                                *span,
+                                                None,
+                                            ));
+                                        }
+                                        self.clbit_const_env.insert(wires[0], r);
+                                        Ok(())
+                                    }
+                                    (_, other) => Err(self.err(
+                                        "E004",
+                                        format!(
+                                            "cannot compound-assign a {} value to a classical bit register",
+                                            const_variant_name(&other)
+                                        ),
+                                        *span,
+                                        None,
+                                    )),
+                                }
+                            }
+                        }
+                    } else {
+                        // Scalar target: fold in const_env/param_env.
+                        if !target.indices.is_empty() {
+                            return Err(self.err(
+                                "E006",
+                                "indexed compound-assignment targets are deferred",
+                                *span,
+                                None,
+                            ));
+                        }
+                        let cur = self.eval_const_val(&Expr::Ident(target.name.clone()))?;
+                        let rhs_val = self.eval_const_val(rhs)?;
+                        let folded = match (cur, rhs_val) {
+                            (ConstVal::Int(a), ConstVal::Int(b)) => {
+                                apply_compound_i64(*op, a, b).map(ConstVal::Int).ok_or_else(|| {
+                                    self.err("E006", "integer compound-assignment overflow", *span, None)
+                                })?
+                            }
+                            (a, b) if a.as_f64().is_some() && b.as_f64().is_some() => {
+                                let x = a.as_f64().unwrap();
+                                let y = b.as_f64().unwrap();
+                                let r = match op {
+                                    ast::CompoundOp::Plus => x + y,
+                                    ast::CompoundOp::Minus => x - y,
+                                    ast::CompoundOp::Star => x * y,
+                                    ast::CompoundOp::Slash => {
+                                        if y == 0.0 {
+                                            return Err(self.err("E006", "division by zero", *span, None));
+                                        }
+                                        x / y
+                                    }
+                                    ast::CompoundOp::Percent => {
+                                        if y == 0.0 {
+                                            return Err(self.err("E006", "modulo by zero", *span, None));
+                                        }
+                                        x % y
+                                    }
+                                    ast::CompoundOp::Pow => x.powf(y),
+                                    _ => {
+                                        return Err(self.err(
+                                            "E004",
+                                            format!("unsupported compound-assignment operator {op:?} for float values"),
+                                            *span,
+                                            None,
+                                        ))
+                                    }
+                                };
+                                ConstVal::Float(r)
+                            }
+                            (cur, other) => {
+                                return Err(self.err(
+                                    "E004",
+                                    format!(
+                                        "cannot compound-assign a {} value onto a {}",
+                                        const_variant_name(&other),
+                                        const_variant_name(&cur)
+                                    ),
+                                    *span,
+                                    None,
+                                ))
+                            }
+                        };
+                        let f = folded.as_f64();
+                        self.const_env.insert(target.name.name.clone(), folded);
                         if let Some(f) = f {
                             self.param_env
                                 .insert(target.name.name.clone(), ParamExpr::Const(f));
@@ -894,6 +1203,27 @@ impl<'a> Lowerer<'a> {
                     let qs = self.resolve_gate_operand(op)?;
                     self.emit_measurements(&qs, Some(&wires), span, out)?;
                 } else if let Some(ClassicalInit::Expr(expr)) = init {
+                    // A top-level `Expr::Call` naming a `def` subroutine is routed through
+                    // lower_gate_call; the binding is folded into the LHS below.
+                    if let Expr::Call { callee, args, .. } = expr {
+                        if self.user_defs.contains_key(&callee.name) {
+                            self.lower_gate_call(&[], callee, args, &[], span, out)?;
+                            let binding = self.last_def_return.take();
+                            if let Some(b) = binding {
+                                return self.fold_def_return_to_decl_lhs(name, len, b, span);
+                            }
+                            return Ok(());
+                        }
+                        // An `extern` declaration call passes through as an opaque
+                        // gate instruction (policy D8); the LHS stays unbound.
+                        if matches!(
+                            self.declared_atomic_gates.get(&callee.name),
+                            Some(None)
+                        ) {
+                            self.lower_gate_call(&[], callee, args, &[], span, out)?;
+                            return Ok(());
+                        }
+                    }
                     let val = self.eval_const_val(expr)?;
                     match val {
                         ConstVal::BitString { value, width } => {
@@ -938,6 +1268,40 @@ impl<'a> Lowerer<'a> {
                 if let Some(init_val) = init {
                     match init_val {
                         ClassicalInit::Expr(expr) => {
+                            // A top-level `Expr::Call` naming a `def` subroutine is routed
+                            // through lower_gate_call; the binding is folded into the LHS.
+                            if let Expr::Call { callee, args, .. } = expr {
+                                if self.user_defs.contains_key(&callee.name) {
+                                    self.lower_gate_call(&[], callee, args, &[], span, out)?;
+                                    let binding = self.last_def_return.take();
+                                    if let Some(b) = binding {
+                                        return self.fold_def_return_to_decl_lhs(name, 0, b, span);
+                                    }
+                                    return Ok(());
+                                }
+                                // An `extern` declaration call passes through as an
+                                // opaque gate instruction (policy D8); its return value
+                                // has no compile-time representation, so bind the LHS to
+                                // the type's zero value to keep later reads resolvable.
+                                if matches!(
+                                    self.declared_atomic_gates.get(&callee.name),
+                                    Some(None)
+                                ) {
+                                    self.lower_gate_call(&[], callee, args, &[], span, out)?;
+                                    let default = match ty.scalar {
+                                        ScalarType::Bool => ConstVal::Bool(false),
+                                        ScalarType::Bit => ConstVal::Bit(false),
+                                        ScalarType::Int | ScalarType::Uint | ScalarType::Float
+                                        | ScalarType::Angle | ScalarType::Duration => {
+                                            ConstVal::Int(0)
+                                        }
+                                        ScalarType::Complex => ConstVal::Float(0.0),
+                                        ScalarType::Qubit => ConstVal::Int(0),
+                                    };
+                                    self.const_env.insert(name.name.clone(), default);
+                                    return Ok(());
+                                }
+                            }
                             let val = self.eval_const_val(expr)?;
                             let f = val.as_f64();
                             self.const_env.insert(name.name.clone(), val);
@@ -962,8 +1326,132 @@ impl<'a> Lowerer<'a> {
                         None,
                     ))
                 } else {
+                    // Uninitialized non-const scalar: bind a default so later reads
+                    // (e.g. `while(~success)` in msd.qasm) resolve. OpenQASM 3 leaves
+                    // the value undefined; rustsetta picks the type's zero value.
+                    let default = match ty.scalar {
+                        ScalarType::Bool => ConstVal::Bool(false),
+                        ScalarType::Bit => ConstVal::Bit(false),
+                        ScalarType::Int | ScalarType::Uint | ScalarType::Float
+                        | ScalarType::Angle | ScalarType::Duration => ConstVal::Int(0),
+                        ScalarType::Complex => ConstVal::Float(0.0),
+                        ScalarType::Qubit => {
+                            return Err(self.err(
+                                "E004",
+                                "qubit declarations require a quantum scope",
+                                span,
+                                None,
+                            ))
+                        }
+                    };
+                    self.const_env.insert(name.name.clone(), default);
                     Ok(())
                 }
+            }
+        }
+    }
+
+    /// Folds a `def` return binding into a declaration LHS.
+    /// - `ReturnBinding::Const(val)`: inserts into `const_env` (and `param_env`
+    ///   when the value folds to a float).
+    /// - `ReturnBinding::Clbit(wires)`: the def's `return measure q;` already
+    ///   emitted `Measure` instructions targeting freshly-allocated clbits; bind
+    ///   those wires to the LHS name so later reads resolve to the measured bits.
+    ///   Known Phase 1 limitation: the LHS's own allocated wires become unused.
+    fn fold_def_return_to_decl_lhs(
+        &mut self,
+        name: &Ident,
+        lhs_len: u32,
+        binding: ReturnBinding,
+        span: SourceSpan,
+    ) -> Result<(), Diagnostic> {
+        match binding {
+            ReturnBinding::Const(val) => {
+                let f = val.as_f64();
+                self.const_env.insert(name.name.clone(), val);
+                if let Some(f) = f {
+                    self.param_env
+                        .insert(name.name.clone(), ParamExpr::Const(f));
+                }
+                Ok(())
+            }
+            ReturnBinding::Clbit(wires) => {
+                if wires.len() != lhs_len as usize {
+                    return Err(self.err(
+                        "E004",
+                        format!(
+                            "def returned {} classical bits but '{}' is declared with width {}",
+                            wires.len(),
+                            name.name,
+                            lhs_len
+                        ),
+                        span,
+                        None,
+                    ));
+                }
+                // The measured wires become the LHS register; the LHS's own
+                // allocated wires are unused but valid (Phase 1 limitation).
+                self.clbit_env.insert(name.name.clone(), wires);
+                Ok(())
+            }
+        }
+    }
+
+    /// Folds a `def` return binding into an assignment target.
+    /// - `ReturnBinding::Const(val)`: inserts into `const_env` (and `param_env`
+    ///   when the value folds to a float).
+    /// - `ReturnBinding::Clbit(wires)`: binds the measured wires to the target
+    ///   name in `clbit_env` (no `clbit_const_env` — a runtime measurement is
+    ///   not a constant).
+    fn fold_def_return_to_assign_target(
+        &mut self,
+        target: &IndexedTarget,
+        binding: ReturnBinding,
+        span: SourceSpan,
+    ) -> Result<(), Diagnostic> {
+        match binding {
+            ReturnBinding::Const(val) => {
+                if !target.indices.is_empty() {
+                    return Err(self.err(
+                        "E006",
+                        "indexed assignment targets require a classical bit register",
+                        span,
+                        Some("Use compile-time 'const' variables or 'c = measure q;'.".into()),
+                    ));
+                }
+                let f = val.as_f64();
+                self.const_env.insert(target.name.name.clone(), val);
+                if let Some(f) = f {
+                    self.param_env
+                        .insert(target.name.name.clone(), ParamExpr::Const(f));
+                }
+                Ok(())
+            }
+            ReturnBinding::Clbit(wires) => {
+                if !target.indices.is_empty() {
+                    return Err(self.err(
+                        "E006",
+                        "indexed assignment targets require a classical bit register",
+                        span,
+                        Some("Use compile-time 'const' variables or 'c = measure q;'.".into()),
+                    ));
+                }
+                let lhs_wires = self.resolve_clbit_target(target)?;
+                if wires.len() != lhs_wires.len() {
+                    return Err(self.err(
+                        "E004",
+                        format!(
+                            "def returned {} classical bits but '{}' is declared with width {}",
+                            wires.len(),
+                            target.name.name,
+                            lhs_wires.len()
+                        ),
+                        span,
+                        None,
+                    ));
+                }
+                self.clbit_env.insert(target.name.name.clone(), wires);
+                Ok(())
             }
         }
     }
@@ -1054,6 +1542,16 @@ impl<'a> Lowerer<'a> {
 
         let saved_depth = self.loop_depth;
         self.loop_depth += 1;
+        // Per-iteration classical scope isolation: a `bit`/`creg` declared inside
+        // the loop body must not collide with the previous iteration's binding
+        // (each unrolled iteration re-declares it). Snapshot the classical name
+        // bindings before the loop and restore them after every iteration, so
+        // body-declared names are fresh each time while outer names stay bound.
+        // The wires stay live in the emitted instructions; only the name bindings
+        // are reset. (`num_clbits` keeps growing, so each iteration's fresh
+        // declarations get distinct wires.)
+        let saved_clbits = self.clbit_env.clone();
+        let saved_clbit_consts = self.clbit_const_env.clone();
         let lower_res = (|| {
             for val in values {
                 let f = val.as_f64();
@@ -1062,9 +1560,15 @@ impl<'a> Lowerer<'a> {
                     self.param_env
                         .insert(var_name.name.clone(), ParamExpr::Const(f));
                 }
-                for s in body {
-                    self.lower_stmt(s, out)?;
-                }
+                let body_res = (|| {
+                    for s in body {
+                        self.lower_stmt(s, out)?;
+                    }
+                    Ok(())
+                })();
+                self.clbit_env = saved_clbits.clone();
+                self.clbit_const_env = saved_clbit_consts.clone();
+                body_res?;
             }
             Ok(())
         })();
@@ -1307,6 +1811,87 @@ impl<'a> Lowerer<'a> {
         span: SourceSpan,
         out: &mut Vec<Instruction>,
     ) -> Result<(), Diagnostic> {
+        // A call naming a user `def` subroutine (paren-only form `f(args);` or
+        // gate-style `f q;` / `Ty(a) q, b;`) inlines the def body. This arm runs
+        // BEFORE extract_modifiers so a gate-style def call with modifiers is
+        // rejected cleanly rather than failing modifier evaluation first.
+        if let Some(decl) = self.user_defs.get(&name.name).cloned() {
+            if !mod_nodes.is_empty() {
+                return Err(self.err(
+                    "E006",
+                    format!(
+                        "gate modifiers on subroutine call '{}' are not supported",
+                        name.name
+                    ),
+                    span,
+                    None,
+                ));
+            }
+            let total_args = param_exprs.len() + qubit_ops.len();
+            if total_args != decl.params.len() {
+                return Err(self.err(
+                    "E004",
+                    format!(
+                        "subroutine '{}' expects {} argument(s), got {}",
+                        name.name,
+                        decl.params.len(),
+                        total_args
+                    ),
+                    span,
+                    None,
+                ));
+            }
+            if self.call_stack.contains(&name.name) {
+                return Err(self.err(
+                    "E006",
+                    format!("recursive subroutine call detected for '{}'", name.name),
+                    span,
+                    None,
+                ));
+            }
+            if self.call_stack.len() >= self.limits.max_inline_depth {
+                return Err(self.err(
+                    "E007",
+                    format!(
+                        "subroutine inlining depth exceeded max_inline_depth ({})",
+                        self.limits.max_inline_depth
+                    ),
+                    span,
+                    None,
+                ));
+            }
+            self.call_stack.push(name.name.clone());
+            let res = (|| self.inline_def_call(&name.name, &decl, param_exprs, qubit_ops, span, out))();
+            self.call_stack.pop();
+            return res;
+        }
+
+        // An `extern` declaration call passes through as an opaque gate instruction
+        // (policy D8: emitters reject it by name). Arguments are not interpreted as
+        // gate parameters in Phase 1 — a classical argument (e.g. `vote(c)`) has no
+        // `ParamExpr` representation, and the emitter rejects the gate regardless.
+        if matches!(
+            self.declared_atomic_gates.get(&name.name),
+            Some(None) // opaque extern/defcal gate, no known signature
+        ) {
+            let mods = self.extract_modifiers(mod_nodes)?;
+            let broadcast_calls = self.resolve_broadcast_operands(qubit_ops, span)?;
+            for qubits in broadcast_calls {
+                self.push_instr(
+                    out,
+                    Instruction::Gate {
+                        name: name.name.clone(),
+                        params: vec![],
+                        qubits,
+                        modifiers: mods.clone(),
+                        span,
+                    },
+                    span,
+                )?;
+            }
+            return Ok(());
+        }
+
         let mods = self.extract_modifiers(mod_nodes)?;
         let params: Vec<ParamExpr> = param_exprs
             .iter()
@@ -1617,6 +2202,234 @@ impl<'a> Lowerer<'a> {
         Ok(())
     }
 
+    /// Inlines a `def` subroutine call: pre-resolves arguments against the caller's
+    /// scope, snapshots the caller scopes (scope isolation), lowers the body with
+    /// top-level `return` interception, then restores the caller scopes.
+    fn inline_def_call(
+        &mut self,
+        def_name: &str,
+        decl: &UserDefDecl,
+        param_exprs: &[Expr],
+        qubit_ops: &[GateOperand],
+        call_span: SourceSpan,
+        out: &mut Vec<Instruction>,
+    ) -> Result<(), Diagnostic> {
+        // 1. Pre-resolve every actual argument against the CALLER's scope, before
+        //    the scopes are taken away. Walk decl.params positionally; each formal
+        //    consumes the next available actual from the correct source:
+        //    - a `Qubit` formal pulls the next `qubit_ops` entry (gate-style form
+        //      `Ty(1) q[0], b;`) if any remain, else the next `param_exprs` entry
+        //      (paren form `f(1, q[0]);`).
+        //    - a `Scalar` formal pulls the next `param_exprs` entry.
+        //    The count check in the caller guarantees the sources are exhausted exactly.
+        let mut pre_bound_qubits: Vec<(String, Vec<QubitId>)> = Vec::new();
+        let mut pre_bound_scalars: Vec<(String, ConstVal)> = Vec::new();
+        let mut pi = 0usize; // index into param_exprs
+        let mut qi = 0usize; // index into qubit_ops
+        for formal in &decl.params {
+            match &formal.ty {
+                ast::DefParameterType::Qubit(_) => {
+                    let qs = if qi < qubit_ops.len() {
+                        let op = &qubit_ops[qi];
+                        qi += 1;
+                        self.resolve_gate_operand(op)?
+                    } else {
+                        let e = &param_exprs[pi];
+                        pi += 1;
+                        self.resolve_qubit_arg_expr(e)?
+                    };
+                    pre_bound_qubits.push((formal.name.name.clone(), qs));
+                }
+                ast::DefParameterType::Scalar(_) => {
+                    let e = &param_exprs[pi];
+                    pi += 1;
+                    let val = self.eval_runtime_value(e)?;
+                    pre_bound_scalars.push((formal.name.name.clone(), val));
+                }
+                ast::DefParameterType::CregLike { span, .. } => {
+                    return Err(self.err(
+                        "E006",
+                        "creg/qreg/array-reference subroutine arguments are deferred (Phase 2: arrays)",
+                        *span,
+                        None,
+                    ));
+                }
+            }
+        }
+
+        // 2. Snapshot caller scopes (std::mem::take, O(1)) — mirrors inline_user_gate.
+        let saved_qubits = std::mem::take(&mut self.qubit_env);
+        let saved_params = std::mem::take(&mut self.param_env);
+        let saved_consts = std::mem::take(&mut self.const_env);
+        let saved_clbits = std::mem::take(&mut self.clbit_env);
+        let saved_clbit_consts = std::mem::take(&mut self.clbit_const_env);
+        let saved_gphase = self.global_phase.clone();
+        let saved_in_gate = self.in_gate_body;
+        let saved_in_def = self.in_def_body;
+        let saved_loop_depth = self.loop_depth;
+
+        self.qubit_env = HashMap::new();
+        self.param_env = HashMap::new();
+        self.const_env = HashMap::new();
+        self.clbit_env = HashMap::new();
+        self.clbit_const_env = HashMap::new();
+        self.global_phase = ParamExpr::zero();
+        self.loop_depth = 0;
+        self.in_def_body = true; // all defs: permits measure/if/while/return + local bit
+
+        // 3. Bind pre-resolved values into the fresh scopes.
+        for (name, qs) in pre_bound_qubits {
+            self.qubit_env.insert(name, qs);
+        }
+        for (name, val) in pre_bound_scalars {
+            if let Some(f) = val.as_f64() {
+                self.param_env.insert(name.clone(), ParamExpr::Const(f));
+            }
+            self.const_env.insert(name, val);
+        }
+
+        // 4. Lower the body, intercepting top-level `return` (Step 6c).
+        let mut body_instrs = Vec::new();
+        let mut return_binding: Option<ReturnBinding> = None;
+        let mut saw_return = false;
+        let lower_res = (|| {
+            for stmt in &decl.body {
+                if let ast::Stmt::Return { value, span } = stmt {
+                    saw_return = true;
+                    return_binding = Some(self.eval_return_value(value.as_ref(), *span, &mut body_instrs)?);
+                    return Ok(()); // truncate: stop after the first return
+                }
+                self.lower_stmt(stmt, &mut body_instrs)?;
+            }
+            Ok(())
+        })();
+
+        let local_gphase = self.global_phase.clone();
+
+        // 5. Restore caller scopes immediately (before propagating errors).
+        self.qubit_env = saved_qubits;
+        self.param_env = saved_params;
+        self.const_env = saved_consts;
+        self.clbit_env = saved_clbits;
+        self.clbit_const_env = saved_clbit_consts;
+        self.global_phase = saved_gphase;
+        self.in_gate_body = saved_in_gate;
+        self.in_def_body = saved_in_def;
+        self.loop_depth = saved_loop_depth;
+
+        lower_res?;
+
+        // 6. Truncate at any __return__ sentinel that survived into the instruction
+        // stream (a `return` nested inside if/while/for within the def body — out of
+        // Phase 1's specially-handled top-level path).
+        if let Some(pos) = body_instrs.iter().position(|i| {
+            matches!(i, Instruction::Gate { name, .. } if name == "__return__")
+        }) {
+            body_instrs.truncate(pos);
+        }
+
+        // 7. Enforce return diagnostics.
+        if decl.return_type.is_some() && !saw_return {
+            return Err(self.err(
+                "E006",
+                format!("def '{def_name}' declares a return type but never returns"),
+                call_span,
+                None,
+            ));
+        }
+        if decl.return_type.is_none() {
+            if let Some(ReturnBinding::Const(_)) = return_binding {
+                return Err(self.err(
+                    "E006",
+                    "'return' with a value in a void 'def'",
+                    call_span,
+                    None,
+                ));
+            }
+        }
+
+        // 8. Stamp call-site spans on inlined instructions from included files.
+        for instr in &mut body_instrs {
+            stamp_call_span_if_included(instr, call_span);
+        }
+
+        // 9. Fold local gphase into the caller (defs have no ctrl, so just add).
+        if !local_gphase.is_zero() {
+            self.global_phase =
+                ParamExpr::Add(Box::new(self.global_phase.clone()), Box::new(local_gphase)).simplify();
+        }
+
+        out.extend(body_instrs);
+
+        // 10. Hand the binding to the caller (decl/assign RHS interception).
+        self.last_def_return = return_binding;
+        Ok(())
+    }
+
+    /// Evaluate a `return` expression in the def's isolated scope, emitting any
+    /// Measure into `body_instrs`. Returns the binding for the caller.
+    fn eval_return_value(
+        &mut self,
+        value: Option<&ast::ReturnExpr>,
+        span: SourceSpan,
+        body_instrs: &mut Vec<Instruction>,
+    ) -> Result<ReturnBinding, Diagnostic> {
+        match value {
+            None => Ok(ReturnBinding::Const(ConstVal::Int(0))), // bare `return;`
+            Some(ast::ReturnExpr::Measure(op)) => {
+                let qs = self.resolve_gate_operand(op)?;
+                // Allocate fresh clbits for the measurement result.
+                let start = self.num_clbits;
+                self.num_clbits += qs.len() as u32;
+                let wires: Vec<ClbitId> = (start..start + qs.len() as u32).collect();
+                self.emit_measurements(&qs, Some(&wires), span, body_instrs)?;
+                Ok(ReturnBinding::Clbit(wires))
+            }
+            Some(ast::ReturnExpr::Expr(expr)) => {
+                // `return <expr>;` or `return h q;` (Expr::QuantumCall).
+                // A quantum call in return position evaluates the gate (emitting it)
+                // and yields nothing meaningful as a value — defer.
+                if let Expr::QuantumCall { .. } = expr {
+                    return Err(self.err(
+                        "E006",
+                        "quantum call in return position is deferred",
+                        expr.span(),
+                        None,
+                    ));
+                }
+                let val = self.eval_runtime_value(expr)?;
+                Ok(ReturnBinding::Const(val))
+            }
+        }
+    }
+
+    /// Resolve a qubit actual-argument `Expr` (paren-form def call) to wire ids.
+    /// Mirrors `resolve_gate_operand` but starts from an `Expr`.
+    fn resolve_qubit_arg_expr(&self, expr: &Expr) -> Result<Vec<QubitId>, Diagnostic> {
+        match expr {
+            Expr::Ident(id) => {
+                self.qubit_env.get(&id.name).cloned().ok_or_else(|| {
+                    self.err(
+                        "E004",
+                        format!("unbound qubit register or alias '{}'", id.name),
+                        id.span,
+                        None,
+                    )
+                })
+            }
+            Expr::Index { target, index, span } => {
+                let base = self.resolve_qubit_arg_expr(target)?;
+                self.select_elements(&base, index, *span, "qubit")
+            }
+            other => Err(self.err(
+                "E004",
+                "expected a qubit register or index in a subroutine qubit argument",
+                other.span(),
+                None,
+            )),
+        }
+    }
+
     /// Promotes a `gphase(α)` accumulated inside a controlled composite gate onto the control wires.
     fn emit_promoted_gphase(
         &mut self,
@@ -1909,6 +2722,21 @@ impl<'a> Lowerer<'a> {
     // -------------------------------------------------------------------------
 
     fn resolve_classical_condition(&self, cond: &Expr) -> Result<ClassicalCondition, Diagnostic> {
+        // A condition that folds to a pure compile-time constant (no clbits) is
+        // representable as an `IntCmp` over constants — e.g. `while(~success)` with
+        // `success` an uninitialized `bool` defaulting to `false`. Fold before the
+        // clbit-extraction paths, which would reject a non-clbit identifier.
+        if !self.looks_like_clbit_expr(cond) {
+            if let Ok(val) = self.eval_runtime_value(cond) {
+                if !matches!(val, ConstVal::ClbitRead(_) | ConstVal::ClbitSliceRead { .. }) {
+                    return Ok(ClassicalCondition::IntCmp {
+                        lhs: Box::new(val.clone()),
+                        op: IntCmpOp::Eq,
+                        rhs: Box::new(val),
+                    });
+                }
+            }
+        }
         match cond {
             // `if (!c[0])`
             Expr::Unary {
@@ -2538,9 +3366,25 @@ impl<'a> Lowerer<'a> {
                 }
             }
             Expr::Call { callee, args, span } => {
+                // A `def` subroutine call inside a larger expression (not a top-level
+                // decl/assign RHS, which is intercepted earlier) is deferred.
+                if self.user_defs.contains_key(&callee.name) {
+                    return Err(self.err(
+                        "E006",
+                        "def return values in expressions require call-as-expression, deferred",
+                        *span,
+                        None,
+                    ));
+                }
                 let val = self.eval_math_intrinsic(&callee.name, args, *span)?;
                 Ok(ConstVal::Float(val))
             }
+            Expr::QuantumCall { span, .. } => Err(self.err(
+                "E006",
+                "quantum call in expression position is deferred",
+                *span,
+                None,
+            )),
             Expr::StringLit { value, span } => {
                 // Bitstring literal: strip `_` separators, validate 0/1 only.
                 let cleaned: String = value.chars().filter(|&c| c != '_').collect();
@@ -2728,8 +3572,25 @@ impl<'a> Lowerer<'a> {
                 }
             }
             Expr::Call { callee, args, span } => {
+                // A `def` subroutine call inside a parameter expression is deferred.
+                if self.user_defs.contains_key(&callee.name) {
+                    return Err(self.err(
+                        "E006",
+                        "def return values in expressions require call-as-expression, deferred",
+                        *span,
+                        None,
+                    ));
+                }
                 let val = self.eval_math_intrinsic(&callee.name, args, *span)?;
                 ParamExpr::Const(val)
+            }
+            Expr::QuantumCall { span, .. } => {
+                return Err(self.err(
+                    "E006",
+                    "quantum call in expression position is deferred",
+                    *span,
+                    None,
+                ))
             }
             Expr::Cast {
                 ty,
@@ -2999,5 +3860,57 @@ fn stamp_call_span_if_included(instr: &mut Instruction, call_span: SourceSpan) {
                 }
             }
         }
+    }
+}
+
+/// Integer semantics of a compound-assignment operator (checked; `None` on overflow).
+fn apply_compound_i64(op: CompoundOp, a: i64, b: i64) -> Option<i64> {
+    match op {
+        CompoundOp::Plus => a.checked_add(b),
+        CompoundOp::Minus => a.checked_sub(b),
+        CompoundOp::Star => a.checked_mul(b),
+        CompoundOp::Slash => {
+            if b == 0 {
+                None
+            } else {
+                Some(a / b)
+            }
+        }
+        CompoundOp::Percent => {
+            if b == 0 {
+                None
+            } else {
+                Some(a % b)
+            }
+        }
+        CompoundOp::Pow => {
+            if b < 0 {
+                None
+            } else {
+                let exp = u32::try_from(b).ok()?;
+                a.checked_pow(exp)
+            }
+        }
+        CompoundOp::BitAnd => Some(a & b),
+        CompoundOp::BitOr => Some(a | b),
+        CompoundOp::BitXor => Some(a ^ b),
+        CompoundOp::Shl => {
+            let shift = u32::try_from(b).ok()?;
+            a.checked_shl(shift)
+        }
+        CompoundOp::Shr => {
+            let shift = u32::try_from(b).ok()?;
+            Some(a.checked_shr(shift).unwrap_or(0))
+        }
+    }
+}
+
+/// Boolean semantics of a compound-assignment operator over two bits.
+fn apply_compound_bool(op: CompoundOp, a: bool, b: bool) -> bool {
+    match op {
+        CompoundOp::BitAnd => a && b,
+        CompoundOp::BitOr => a || b,
+        CompoundOp::BitXor => a ^ b,
+        _ => a, // non-boolean ops on bits are rejected before reaching here
     }
 }
