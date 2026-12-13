@@ -51,15 +51,15 @@ Status legend: `supported` = parses and lowers to an IR node the emitters consum
 | `quantumCallExpression` | supported | `rustsetta-syntax/src/parser.rs:parse_prefix_expr` |
 | `rangeExpression` | supported | `rustsetta-syntax/src/parser.rs:parse_range_after_lbracket` |
 | `setExpression` | supported | `rustsetta-syntax/src/parser.rs:parse_discrete_set` |
-| `arrayLiteral` | not-implemented | `no array literal handler (E001)` |
-| `indexOperator` | supported | `rustsetta-syntax/src/parser.rs:parse_index_item_until_rbracket` |
+| `arrayLiteral` | supported | `rustsetta-syntax/src/parser.rs:parse_array_literal` |
+| `indexOperator` | supported | `rustsetta-syntax/src/parser.rs:parse_index_items_until_rbracket` |
 | `indexedIdentifier` | supported | `rustsetta-syntax/src/parser.rs:parse_indexed_target` |
 | `returnSignature` | supported | `rustsetta-syntax/src/parser.rs:parse_def_stmt` |
 | `gateModifier` | supported | `rustsetta-syntax/src/parser.rs:parse_modified_call_or_gphase` |
 | `scalarType` | supported | `rustsetta-syntax/src/parser.rs:parse_type_spec` |
 | `qubitType` | supported | `rustsetta-syntax/src/parser.rs:parse_type_spec` |
-| `arrayType` | not-implemented | `no array type handler (E001)` |
-| `arrayReferenceType` | not-implemented | `no readonly/mutable array handler (E001)` |
+| `arrayType` | supported | `rustsetta-syntax/src/parser.rs:parse_array_type` |
+| `arrayReferenceType` | supported | `rustsetta-syntax/src/parser.rs:parse_array_type` |
 | `designator` | supported | `rustsetta-syntax/src/parser.rs:parse_type_spec` |
 | `defcalTarget` | supported | `rustsetta-syntax/src/parser.rs:parse_defcal_stub` |
 | `defcalArgumentDefinition` | supported | `rustsetta-syntax/src/parser.rs:parse_defcal_stub` |
@@ -77,9 +77,9 @@ Status legend: `supported` = parses and lowers to an IR node the emitters consum
 
 ## Summary
 
-- **51/68** rules supported
+- **54/68** rules supported
 - **0/68** rules partially supported
 - **10/68** rules ir-supported
 - **2/68** rules deferred with an explicit diagnostic
-- **5/68** rules not implemented
+- **2/68** rules not implemented
 

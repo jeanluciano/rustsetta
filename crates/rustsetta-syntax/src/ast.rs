@@ -42,6 +42,21 @@ pub struct TypeSpec {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ArrayType {
+    pub elem: TypeSpec,
+    pub dims: Vec<Expr>,
+    pub readonly: bool,
+    pub dim_eq: Option<Expr>,
+    pub span: SourceSpan,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum IoType {
+    Scalar(TypeSpec),
+    Array(ArrayType),
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum ClassicalInit {
     Expr(Expr),
     Measure(GateOperand),
@@ -90,8 +105,14 @@ pub enum Stmt {
         init: Option<ClassicalInit>,
         span: SourceSpan,
     },
+    ArrayDecl {
+        ty: ArrayType,
+        name: Ident,
+        init: Option<Expr>,
+        span: SourceSpan,
+    },
     InputDecl {
-        ty: TypeSpec,
+        ty: IoType,
         name: Ident,
         span: SourceSpan,
     },
@@ -190,7 +211,7 @@ pub enum Stmt {
         span: SourceSpan,
     },
     OutputDecl {
-        ty: TypeSpec,
+        ty: IoType,
         name: Ident,
         span: SourceSpan,
     },
@@ -223,6 +244,7 @@ impl Stmt {
             Self::Include { span, .. }
             | Self::QuantumDecl { span, .. }
             | Self::ClassicalDecl { span, .. }
+            | Self::ArrayDecl { span, .. }
             | Self::InputDecl { span, .. }
             | Self::AliasDecl { span, .. }
             | Self::GateDecl { span, .. }
@@ -341,6 +363,7 @@ pub enum DefParameterType {
     Scalar(TypeSpec),
     Qubit(TypeSpec),
     CregLike { name: Ident, span: SourceSpan },
+    ArrayRef(ArrayType),
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -358,6 +381,7 @@ pub enum ExternArgument {
         span: SourceSpan,
     },
     ArrayRef {
+        ty: ArrayType,
         span: SourceSpan,
     },
 }
@@ -450,6 +474,10 @@ pub enum Expr {
         operand: Box<Expr>,
         span: SourceSpan,
     },
+    ArrayLiteral {
+        elems: Vec<Expr>,
+        span: SourceSpan,
+    },
 }
 
 impl Expr {
@@ -465,7 +493,8 @@ impl Expr {
             | Self::Binary { span, .. }
             | Self::Cast { span, .. }
             | Self::Call { span, .. }
-            | Self::QuantumCall { span, .. } => *span,
+            | Self::QuantumCall { span, .. }
+            | Self::ArrayLiteral { span, .. } => *span,
             Self::Ident(id) => id.span,
         }
     }

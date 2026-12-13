@@ -112,6 +112,10 @@ fn const_val_to_py(value: &rustsetta_ir::ConstVal) -> Value {
         rustsetta_ir::ConstVal::Complex(re, im) => serde_json::json!({"kind": "complex", "re": re, "im": im}),
         rustsetta_ir::ConstVal::ClbitRead(id) => serde_json::json!({"kind": "clbit_read", "clbit": id}),
         rustsetta_ir::ConstVal::ClbitSliceRead { clbits } => serde_json::json!({"kind": "clbit_slice_read", "clbits": clbits}),
+        rustsetta_ir::ConstVal::Array(items) => serde_json::json!({
+            "kind": "array",
+            "items": items.iter().map(const_val_to_py).collect::<Vec<_>>(),
+        }),
     }
 }
 

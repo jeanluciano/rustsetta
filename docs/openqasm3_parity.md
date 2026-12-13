@@ -31,7 +31,7 @@ human-readable companion to two machine-checkable artifacts:
 |---|---|
 | **Header & includes** | `OPENQASM 3.0;` / `OPENQASM 3;`, `include "stdgates.inc";` (virtual, in-memory) |
 | **Quantum declarations** | `qubit q;`, `qubit[N] q;`, physical qubits `$0`, `$1` (auto-expand width) |
-| **Classical & symbolic** | `bit c;`, `bit[N] c;`, `complex z;` / `complex[4] z;`, `const int/float/angle/bool x = ...;`, `input float[64]/angle theta;`, casts `int(x)`/`uint(x)`/`float(x)`/`angle(x)`/`bool(x)`/`bit(x)`/`complex(x)` |
+| **Classical & symbolic** | `bit c;`, `bit[N] c;`, `complex z;` / `complex[4] z;`, `const int/float/angle/bool x = ...;`, `input float[64]/angle theta;`, compile-time `array[T, n, ...]` (`readonly`/`mutable`, `#dim=`, nested `{...}` literals, `a[i][j]` / `a[i, j]`, `sizeof`), casts `int(x)`/`uint(x)`/`float(x)`/`angle(x)`/`bool(x)`/`bit(x)`/`complex(x)` |
 | **Indexing & aliases** | `q[i]`, `q[a:b]`, `q[a:step:b]`, `q[{0, 2}]`, `q1 ++ q2`, `let alias = ...;` |
 | **Expressions** | arithmetic, comparisons, bitwise ops, compound boolean conditions `&&`/`||`/`!`, relational comparisons `<`/`<=`/`>`/`>=` over measured bits, `pi`/`π`, `tau`/`τ`, `euler`/`ℇ`, `sin`/`cos`/`tan`/`asin`/`acos`/`atan`/`exp`/`ln`/`sqrt` |
 | **Gates & broadcasts** | stdgates, user-defined `gate name(params) qubits { ... }`, register broadcasting, unknown hardware gates |
@@ -66,7 +66,8 @@ mis-compiled:
 - Full OpenPulse `cal` / `defcalgrammar` waveform lowering (captured as opaque `DefcalStub`)
 - OpenQASM 2.0 compatibility mode and `IR -> OpenQASM` pretty-printing (planned v0.2)
 - `def` return values used inside larger expressions (`int x = f() + 1;`) — deferred `E006`
-- `def` with `creg`/`qreg`/array-reference arguments — deferred `E006` (Phase 2: arrays)
+- `def` with `creg`/`qreg` arguments — deferred `E006` (compile-time `readonly`/`mutable array[...]` references are supported)
+- Runtime array mutation (`a[i] = ...;`, `a = ...;`) — deferred `E006` (arrays are compile-time constants)
 - `extern` with quantum arguments — rejected `E006`/`E001` (no quantum ABI in CircuitIr)
 
 ## Not implemented
@@ -74,8 +75,7 @@ mis-compiled:
 No handler exists; the parser reports a syntax error (`E001`). These are the
 grammar rules with no rustsetta counterpart (see `docs/grammar_coverage.md`):
 
-`array` types (`array[T, n]`, `readonly`/`mutable`, `#dim=`), `durationof`, `stretch`,
-`cal` blocks, `defcalgrammar`.
+`durationof`, `stretch`, `cal` blocks, `defcalgrammar`.
 
 ## Known divergences from the spec
 

@@ -298,6 +298,8 @@ pub enum ConstVal {
     ClbitRead(ClbitId),
     /// Read of a multi-bit classical register (runtime value).
     ClbitSliceRead { clbits: Vec<ClbitId> },
+    /// Compile-time constant array (1D or nested multi-dimensional).
+    Array(Vec<ConstVal>),
 }
 
 impl ConstVal {
@@ -314,7 +316,8 @@ impl ConstVal {
             | Self::Stretch(_)
             | Self::Complex(..)
             | Self::ClbitRead(_)
-            | Self::ClbitSliceRead { .. } => None,
+            | Self::ClbitSliceRead { .. }
+            | Self::Array(_) => None,
         }
     }
 
@@ -335,7 +338,11 @@ impl ConstVal {
             ConstVal::Angle(v) => Some(ScalarVal::Angle(*v)),
             ConstVal::Bit(v) => Some(ScalarVal::Bit(*v)),
             ConstVal::Complex(re, im) => Some(ScalarVal::Complex(*re, *im)),
-            ConstVal::Duration(_) | ConstVal::Stretch(_) | ConstVal::ClbitRead(_) | ConstVal::ClbitSliceRead { .. } => None,
+            ConstVal::Duration(_)
+            | ConstVal::Stretch(_)
+            | ConstVal::ClbitRead(_)
+            | ConstVal::ClbitSliceRead { .. }
+            | ConstVal::Array(_) => None,
         }
     }
 
@@ -362,6 +369,7 @@ pub fn const_variant_name(v: &ConstVal) -> &'static str {
         ConstVal::Stretch(_) => "stretch",
         ConstVal::Complex(..) => "complex",
         ConstVal::ClbitRead(_) | ConstVal::ClbitSliceRead { .. } => "runtime classical bit",
+        ConstVal::Array(_) => "array",
     }
 }
 

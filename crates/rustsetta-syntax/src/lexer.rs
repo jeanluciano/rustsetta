@@ -130,9 +130,10 @@ impl<'a> Lexer<'a> {
                 continue;
             }
 
-            // `#pragma <text>` consumes the rest of the line as a single token.
-            // A bare `#` (or `#` not followed by `pragma`) falls through to the
-            // `other =>` arm and keeps its "unexpected character '#'" error.
+            // `#pragma <text>` consumes the rest of the line as a single token;
+            // `#dim` lexes as `TokenKind::Dim` (used in `arrayReferenceType`).
+            // Any other `#` falls through to the `other =>` arm and keeps its
+            // "unexpected character '#'" error.
             if ch == '#' {
                 self.pos += 1; // consume '#'
                 if self.source[self.pos..].starts_with("pragma") {
@@ -151,7 +152,19 @@ impl<'a> Lexer<'a> {
                     self.push_tok(TokenKind::Pragma(payload), start, self.pos);
                     continue;
                 }
-                // Not a pragma: rewind to the '#' so the `other =>` arm
+                if self.source[self.pos..].starts_with("dim") {
+                    let after_dim = self.pos + "dim".len();
+                    let next_is_ident = self.source[after_dim..]
+                        .chars()
+                        .next()
+                        .is_some_and(is_ident_continue);
+                    if !next_is_ident {
+                        self.pos = after_dim;
+                        self.push_tok(TokenKind::Dim, start, self.pos);
+                        continue;
+                    }
+                }
+                // Not a pragma or `#dim`: rewind to the '#' so the `other =>` arm
                 // reports it with a one-character span, as before.
                 self.pos = start;
             }

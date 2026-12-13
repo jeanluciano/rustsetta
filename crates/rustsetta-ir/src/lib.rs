@@ -374,4 +374,183 @@ if (c[0] == 1) {
             .iter()
             .any(|i| matches!(i, Instruction::IfElse { .. })));
     }
+
+    #[test]
+    fn folds_1d_and_2d_arrays_and_indexing_into_gate_angles() {
+        let src = r#"
+            OPENQASM 3.0;
+            include "stdgates.inc";
+            const int N = 2;
+            array[float[64], N] angles = {pi / 2, pi / 4};
+            array[float[64], 2, 2] grid = {{0.25, 0.5}, {0.75, 1.0}};
+            array[float[64], 2] row0 = grid[0];
+            array[int[32], 3] zeros;
+            array[int[32], 0] empty = {};
+            qubit[2] q;
+            rz(angles[0]) q[0];
+            rx(grid[1][0]) q[0];
+            ry(grid[1, 1]) q[1];
+            rz(row0[1]) q[1];
+            if (zeros[2] == 0) { x q[0]; }
+            if (sizeof(grid) == 2 && sizeof(grid, 1) == 2 && sizeof(empty) == 0) { h q[1]; }
+        "#;
+        let ir = compile_qasm3(src).expect("compile-time arrays should lower cleanly");
+        let gates: Vec<(&str, Option<f64>)> = ir
+            .instructions
+            .iter()
+            .filter_map(|i| match i {
+                Instruction::Gate { name, params, .. } => {
+                    Some((name.as_str(), params.first().and_then(|p| p.as_const())))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(gates.len(), 6);
+        assert_eq!(gates[0].0, "rz");
+        assert!((gates[0].1.unwrap() - std::f64::consts::FRAC_PI_2).abs() < 1e-12);
+        assert_eq!(gates[1].0, "rx");
+        assert!((gates[1].1.unwrap() - 0.75).abs() < 1e-12);
+        assert_eq!(gates[2].0, "ry");
+        assert!((gates[2].1.unwrap() - 1.0).abs() < 1e-12);
+        assert_eq!(gates[3].0, "rz");
+        assert!((gates[3].1.unwrap() - 0.5).abs() < 1e-12);
+        assert_eq!(gates[4].0, "x");
+        assert_eq!(gates[5].0, "h");
+    }
+
+    #[test]
+    fn supports_array_slicing_for_iteration_and_output() {
+        let src = r#"
+            OPENQASM 3.0;
+            include "stdgates.inc";
+            array[int[32], 4] idxs = {0, 1, 2, 3};
+            array[int[32], 2] sub = idxs[1:2];
+            qubit[4] q;
+            for int i in sub {
+                h q[i];
+            }
+            output array[int[32], 2] sub;
+        "#;
+        let ir = compile_qasm3(src).expect("array slicing and for-in-array should lower cleanly");
+        let h_qubits: Vec<u32> = ir
+            .instructions
+            .iter()
+            .filter_map(|i| match i {
+                Instruction::Gate { name, qubits, .. } if name == "h" => Some(qubits[0]),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(h_qubits, vec![1, 2]);
+        let out = ir.instructions.iter().find_map(|i| match i {
+            Instruction::Output { name, value, .. } => Some((name.as_str(), value)),
+            _ => None,
+        });
+        assert_eq!(
+            out,
+            Some(("sub", &ConstVal::Array(vec![ConstVal::Int(1), ConstVal::Int(2)])))
+        );
+    }
+
+    #[test]
+    fn supports_def_with_array_ref_and_dim_eq_params() {
+        let src = r#"
+            OPENQASM 3.0;
+            include "stdgates.inc";
+            def apply_row(readonly array[float[64], #dim=2] m, qubit q) {
+                if (sizeof(m, 0) == 2 && sizeof(m, 1) == 2) {
+                    rz(m[1, 0]) q;
+                }
+            }
+            def noop_refs(readonly array[int[32], 2] a, mutable array[int[32], 2] b) {}
+            array[float[64], 2, 2] angles = {{0.1, 0.2}, {0.3, 0.4}};
+            array[int[32], 2] v = {1, 2};
+            qubit[1] q;
+            apply_row(angles, q[0]);
+            noop_refs(v, v);
+        "#;
+        let ir = compile_qasm3(src).expect("def with arrayReferenceType params should lower");
+        let rz_angles: Vec<f64> = ir
+            .instructions
+            .iter()
+            .filter_map(|i| match i {
+                Instruction::Gate { name, params, .. } if name == "rz" => params[0].as_const(),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(rz_angles.len(), 1);
+        assert!((rz_angles[0] - 0.3).abs() < 1e-12);
+    }
+
+    #[test]
+    fn rejects_array_mutation_and_whole_array_reassignment_with_e006() {
+        let indexed_mut = r#"
+            OPENQASM 3.0;
+            array[int[32], 3] a = {1, 2, 3};
+            a[1] = 5;
+        "#;
+        let errs = compile_qasm3(indexed_mut).unwrap_err();
+        assert_eq!(errs[0].code, "E006");
+        assert!(errs[0].message.contains("array mutation"));
+
+        let whole_mut = r#"
+            OPENQASM 3.0;
+            array[int[32], 3] a = {1, 2, 3};
+            a = {4, 5, 6};
+        "#;
+        let errs = compile_qasm3(whole_mut).unwrap_err();
+        assert_eq!(errs[0].code, "E006");
+        assert!(errs[0].message.contains("array mutation"));
+
+        let def_mut = r#"
+            OPENQASM 3.0;
+            def mutate(mutable array[int[32], 2] a) { a[0] = 9; }
+            array[int[32], 2] v = {1, 2};
+            mutate(v);
+        "#;
+        let errs = compile_qasm3(def_mut).unwrap_err();
+        assert_eq!(errs[0].code, "E006");
+        assert!(errs[0].message.contains("array mutation"));
+    }
+
+    #[test]
+    fn rejects_array_oob_negative_dim_and_shape_mismatch() {
+        let oob = r#"
+            OPENQASM 3.0;
+            array[int[32], 2] a = {1, 2};
+            int x = a[2];
+        "#;
+        assert_eq!(compile_qasm3(oob).unwrap_err()[0].code, "E003");
+
+        let neg_dim = r#"
+            OPENQASM 3.0;
+            array[int[32], -1] a;
+        "#;
+        assert_eq!(compile_qasm3(neg_dim).unwrap_err()[0].code, "E003");
+
+        let mismatch = r#"
+            OPENQASM 3.0;
+            array[int[32], 3] a = {1, 2};
+        "#;
+        assert_eq!(compile_qasm3(mismatch).unwrap_err()[0].code, "E004");
+
+        let extra_nesting = r#"
+            OPENQASM 3.0;
+            array[int[32], 2] a = {{1}, {2}};
+        "#;
+        assert_eq!(compile_qasm3(extra_nesting).unwrap_err()[0].code, "E004");
+
+        let elem_type_mismatch = r#"
+            OPENQASM 3.0;
+            array[int[32], 2] a = {true, false};
+        "#;
+        let errs = compile_qasm3(elem_type_mismatch).unwrap_err();
+        assert_eq!(errs[0].code, "E004");
+        assert!(errs[0].message.contains("element type mismatch"));
+
+        let huge_uninit = r#"
+            OPENQASM 3.0;
+            array[int[32], 1000000000] a;
+        "#;
+        assert_eq!(compile_qasm3(huge_uninit).unwrap_err()[0].code, "E007");
+    }
 }

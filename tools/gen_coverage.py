@@ -98,9 +98,9 @@ RULE_MAP: dict[str, tuple[str, str]] = {
     # --- types ---
     "scalarType": ("supported", "rustsetta-syntax/src/parser.rs:parse_type_spec"),
     "qubitType": ("supported", "rustsetta-syntax/src/parser.rs:parse_type_spec"),
-    "arrayType": ("missing", "no array type handler (E001)"),
-    "arrayReferenceType": ("missing", "no readonly/mutable array handler (E001)"),
-    "arrayLiteral": ("missing", "no array literal handler (E001)"),
+    "arrayType": ("supported", "rustsetta-syntax/src/parser.rs:parse_array_type"),
+    "arrayReferenceType": ("supported", "rustsetta-syntax/src/parser.rs:parse_array_type"),
+    "arrayLiteral": ("supported", "rustsetta-syntax/src/parser.rs:parse_array_literal"),
     # --- expressions ---
     "expression": ("supported", "rustsetta-syntax/src/parser.rs:parse_expr"),
     "expressionList": ("supported", "rustsetta-syntax/src/parser.rs:parse_modified_call_or_gphase"),
@@ -110,7 +110,7 @@ RULE_MAP: dict[str, tuple[str, str]] = {
     "quantumCallExpression": ("supported", "rustsetta-syntax/src/parser.rs:parse_prefix_expr"),
     "rangeExpression": ("supported", "rustsetta-syntax/src/parser.rs:parse_range_after_lbracket"),
     "setExpression": ("supported", "rustsetta-syntax/src/parser.rs:parse_discrete_set"),
-    "indexOperator": ("supported", "rustsetta-syntax/src/parser.rs:parse_index_item_until_rbracket"),
+    "indexOperator": ("supported", "rustsetta-syntax/src/parser.rs:parse_index_items_until_rbracket"),
     "indexedIdentifier": ("supported", "rustsetta-syntax/src/parser.rs:parse_indexed_target"),
 }
 

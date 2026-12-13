@@ -360,4 +360,102 @@ mod tests {
         assert!(matches!(params[0].ty, ast::DefParameterType::CregLike { .. }));
         assert!(matches!(params[1].ty, ast::DefParameterType::CregLike { .. }));
     }
+
+    #[test]
+    fn parses_array_declarations_literals_and_indexing() {
+        let src = r#"
+            OPENQASM 3.0;
+            array[int[8], 16] my_ints;
+            array[float[64], 8, 4] my_doubles;
+            array[uint[32], 4] a = {5, 6, 7, 8,};
+            array[float[32], 2, 2] grid = {{0.5, 1.0}, {-0.4, 0.7}};
+            array[int, 0] empty = {};
+            int x = grid[0][1];
+            float y = grid[1, 0];
+            grid[1, 0] = -0.45;
+            output array[uint[32], 4] a;
+        "#;
+        let parsed = parse_qasm3_source(src);
+        assert!(parsed.errors.is_empty(), "unexpected errors: {:?}", parsed.errors);
+        let array_decls: Vec<_> = parsed
+            .program
+            .stmts
+            .iter()
+            .filter(|s| matches!(s, ast::Stmt::ArrayDecl { .. }))
+            .collect();
+        assert_eq!(array_decls.len(), 5);
+        assert!(parsed.program.stmts.iter().any(|s| matches!(
+            s,
+            ast::Stmt::ArrayDecl {
+                init: Some(ast::Expr::ArrayLiteral { elems, .. }),
+                ..
+            } if elems.is_empty()
+        )));
+        assert!(parsed.program.stmts.iter().any(|s| matches!(
+            s,
+            ast::Stmt::OutputDecl {
+                ty: ast::IoType::Array(_),
+                ..
+            }
+        )));
+    }
+
+    #[test]
+    fn parses_array_reference_types_in_def_and_extern() {
+        let src = r#"
+            OPENQASM 3.0;
+            def copy_3(readonly array[uint[8], 3] in_arr, mutable array[uint[8], 3] out_arr) {}
+            def nd(readonly array[int[32], #dim=3] m) {}
+            extern process(readonly array[float[64], #dim=2], mutable array[int, 4]);
+        "#;
+        let parsed = parse_qasm3_source(src);
+        assert!(parsed.errors.is_empty(), "unexpected errors: {:?}", parsed.errors);
+
+        let defs: Vec<_> = parsed
+            .program
+            .stmts
+            .iter()
+            .filter_map(|s| match s {
+                ast::Stmt::Def { params, .. } => Some(params),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(defs.len(), 2);
+        assert!(matches!(
+            &defs[0][0].ty,
+            ast::DefParameterType::ArrayRef(ty) if ty.readonly && ty.dims.len() == 1 && ty.dim_eq.is_none()
+        ));
+        assert!(matches!(
+            &defs[0][1].ty,
+            ast::DefParameterType::ArrayRef(ty) if !ty.readonly && ty.dims.len() == 1
+        ));
+        assert!(matches!(
+            &defs[1][0].ty,
+            ast::DefParameterType::ArrayRef(ty) if ty.readonly && ty.dim_eq.is_some()
+        ));
+
+        let ext = parsed
+            .program
+            .stmts
+            .iter()
+            .find_map(|s| match s {
+                ast::Stmt::Extern { args, .. } => Some(args),
+                _ => None,
+            })
+            .expect("expected Extern statement");
+        assert_eq!(ext.len(), 2);
+        assert!(matches!(&ext[0], ast::ExternArgument::ArrayRef { ty, .. } if ty.dim_eq.is_some()));
+        assert!(matches!(&ext[1], ast::ExternArgument::ArrayRef { ty, .. } if !ty.readonly));
+    }
+
+    #[test]
+    fn rejects_invalid_hash_tokens_while_accepting_dim() {
+        let bad = "OPENQASM 3.0;\n#dimension\n";
+        let parsed = parse_qasm3_source(bad);
+        assert!(
+            parsed.errors.iter().any(|e| e.message.contains("unexpected character '#'")),
+            "expected unexpected '#' error, got {:?}",
+            parsed.errors
+        );
+    }
 }

@@ -34,6 +34,7 @@ inductive ConstVal where
   | complex (re im : Float)
   | clbitRead (c : UInt32)
   | clbitSliceRead (clbits : List UInt32)
+  | array (items : List ConstVal)
   deriving Repr, BEq
 
 mutual

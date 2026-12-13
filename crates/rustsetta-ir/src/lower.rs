@@ -3,9 +3,9 @@ use crate::ir::*;
 use crate::validate::validate_circuit;
 use crate::scalar_kernel::{eval_cast, ScalarCastTarget, ScalarError, ScalarVal};
 use rustsetta_syntax::ast::{
-    self, AssignRhs, BinaryOp, ClassicalInit, CompoundOp, Expr, ForIterable, GateOperand, Ident,
-    IndexItem, IndexedTarget, ModifierKind, ModifierNode, RangeExpr, ScalarType, Stmt, TypeSpec,
-    UnaryOp,
+    self, ArrayType, AssignRhs, BinaryOp, ClassicalInit, CompoundOp, Expr, ForIterable,
+    GateOperand, Ident, IndexItem, IndexedTarget, IoType, ModifierKind, ModifierNode, RangeExpr,
+    ScalarType, Stmt, TypeSpec, UnaryOp,
 };
 use rustsetta_syntax::{parse_qasm3_source, ParsedSource, SourceMap, SourceSpan};
 use std::collections::{HashMap, HashSet};
@@ -319,6 +319,13 @@ impl<'a> Lowerer<'a> {
                 span,
             } => self.lower_classical_decl(*is_const, ty, name, init.as_ref(), *span, out),
 
+            Stmt::ArrayDecl {
+                ty,
+                name,
+                init,
+                span,
+            } => self.lower_array_decl(ty, name, init.as_ref(), *span),
+
             Stmt::InputDecl { ty, name, span } => {
                 if self.in_gate_body || self.in_def_body {
                     return Err(self.err(
@@ -328,6 +335,17 @@ impl<'a> Lowerer<'a> {
                         None,
                     ));
                 }
+                let ty = match ty {
+                    IoType::Scalar(s) => s,
+                    IoType::Array(arr_ty) => {
+                        return Err(self.err(
+                            "E006",
+                            "unsupported 'input' array parameter",
+                            arr_ty.span,
+                            Some("Use scalar 'input float[64] theta;' or 'input angle theta;'.".into()),
+                        ));
+                    }
+                };
                 if !matches!(ty.scalar, ScalarType::Float | ScalarType::Angle | ScalarType::Int | ScalarType::Uint) {
                     return Err(self.err(
                         "E006",
@@ -477,14 +495,8 @@ impl<'a> Lowerer<'a> {
                             ));
                         }
                     }
-                    if let ast::ExternArgument::ArrayRef { span } = arg {
-                        return Err(self.err(
-                            "E006",
-                            "extern array-reference arguments are deferred (Phase 2: arrays)",
-                            *span,
-                            None,
-                        ));
-                    }
+                    // `ExternArgument::ArrayRef` is accepted as an opaque extern signature;
+                    // calls pass through as Instruction::Gate and are rejected by emitters (D8).
                 }
                 // Register as an opaque gate with unknown arity (None); calls pass through
                 // as Instruction::Gate and are rejected by emitters per policy D8.
@@ -675,6 +687,17 @@ impl<'a> Lowerer<'a> {
                             )),
                         }
                     } else {
+                        if matches!(
+                            self.const_env.get(&target.name.name),
+                            Some(ConstVal::Array(_))
+                        ) {
+                            return Err(self.err(
+                                "E006",
+                                "runtime array mutation is not representable in the current IR",
+                                *span,
+                                None,
+                            ));
+                        }
                         if !target.indices.is_empty() {
                             return Err(self.err(
                                 "E006",
@@ -788,6 +811,17 @@ impl<'a> Lowerer<'a> {
                         }
                     } else {
                         // Scalar target: fold in const_env/param_env.
+                        if matches!(
+                            self.const_env.get(&target.name.name),
+                            Some(ConstVal::Array(_))
+                        ) {
+                            return Err(self.err(
+                                "E006",
+                                "runtime array mutation is not representable in the current IR",
+                                *span,
+                                None,
+                            ));
+                        }
                         if !target.indices.is_empty() {
                             return Err(self.err(
                                 "E006",
@@ -1351,6 +1385,323 @@ impl<'a> Lowerer<'a> {
         }
     }
 
+    fn lower_array_decl(
+        &mut self,
+        ty: &ArrayType,
+        name: &Ident,
+        init: Option<&Expr>,
+        span: SourceSpan,
+    ) -> Result<(), Diagnostic> {
+        if self.in_gate_body {
+            return Err(self.err(
+                "E006",
+                "cannot declare arrays inside a 'gate' body",
+                span,
+                None,
+            ));
+        }
+        if ty.elem.scalar == ScalarType::Qubit {
+            return Err(self.err(
+                "E004",
+                "array element type cannot be 'qubit'",
+                ty.elem.span,
+                None,
+            ));
+        }
+
+        let val = if let Some(dim_expr) = &ty.dim_eq {
+            let rank = self.eval_const_i64(dim_expr, "array rank (#dim)")?;
+            if rank < 0 {
+                return Err(self.err(
+                    "E003",
+                    format!("array rank (#dim) must be non-negative, got {rank}"),
+                    dim_expr.span(),
+                    None,
+                ));
+            }
+            let Some(init_expr) = init else {
+                return Err(self.err(
+                    "E004",
+                    format!("array '{}' declared with '#dim=' requires an initializer", name.name),
+                    span,
+                    None,
+                ));
+            };
+            let v = self.eval_const_val(init_expr)?;
+            self.validate_array_rank(&v, rank as usize, ty.elem.scalar, init_expr.span())?;
+            v
+        } else {
+            let dims = self.eval_array_dims(&ty.dims)?;
+            if let Some(init_expr) = init {
+                let v = self.eval_const_val(init_expr)?;
+                self.validate_array_shape(&v, &dims, ty.elem.scalar, init_expr.span())?;
+                v
+            } else {
+                let default_elem = self.default_array_elem(&ty.elem, span)?;
+                build_zero_array(&dims, &default_elem)
+            }
+        };
+
+        self.const_env.insert(name.name.clone(), val);
+        self.param_env.remove(&name.name);
+        Ok(())
+    }
+
+    fn eval_array_dims(&self, dim_exprs: &[Expr]) -> Result<Vec<usize>, Diagnostic> {
+        let mut dims = Vec::with_capacity(dim_exprs.len());
+        let mut total: usize = 1;
+        for d_expr in dim_exprs {
+            let d = self.eval_const_i64(d_expr, "array dimension")?;
+            if d < 0 {
+                return Err(self.err(
+                    "E003",
+                    format!("array dimension must be non-negative, got {d}"),
+                    d_expr.span(),
+                    None,
+                ));
+            }
+            let d_usize = usize::try_from(d).map_err(|_| {
+                self.err(
+                    "E007",
+                    format!("array dimension {d} overflows platform usize"),
+                    d_expr.span(),
+                    None,
+                )
+            })?;
+            total = total.checked_mul(d_usize).ok_or_else(|| {
+                self.err(
+                    "E007",
+                    "array total element count overflowed",
+                    d_expr.span(),
+                    None,
+                )
+            })?;
+            if total > self.limits.max_instructions {
+                return Err(self.err(
+                    "E007",
+                    format!(
+                        "array total element count {total} exceeds CompileLimits::max_instructions ({})",
+                        self.limits.max_instructions
+                    ),
+                    d_expr.span(),
+                    None,
+                ));
+            }
+            dims.push(d_usize);
+        }
+        Ok(dims)
+    }
+
+    fn default_array_elem(&self, ty: &TypeSpec, span: SourceSpan) -> Result<ConstVal, Diagnostic> {
+        match ty.scalar {
+            ScalarType::Int => Ok(ConstVal::Int(0)),
+            ScalarType::Uint => Ok(ConstVal::Uint(0)),
+            ScalarType::Float => Ok(ConstVal::Float(0.0)),
+            ScalarType::Angle => Ok(ConstVal::Angle(0.0)),
+            ScalarType::Bool => Ok(ConstVal::Bool(false)),
+            ScalarType::Bit => {
+                if ty.designator.is_some() {
+                    let width = self.resolve_decl_width(ty, "bit")?;
+                    if width > 64 {
+                        return Err(self.err(
+                            "E007",
+                            format!("bit width {width} exceeds 64-bit constant limit"),
+                            span,
+                            None,
+                        ));
+                    }
+                    if width == 1 {
+                        Ok(ConstVal::Bit(false))
+                    } else {
+                        Ok(ConstVal::BitString { value: 0, width })
+                    }
+                } else {
+                    Ok(ConstVal::Bit(false))
+                }
+            }
+            ScalarType::Complex => Ok(ConstVal::Complex(0.0, 0.0)),
+            ScalarType::Duration => Ok(ConstVal::Duration(ParamExpr::zero())),
+            ScalarType::Qubit => Err(self.err(
+                "E004",
+                "array element type cannot be 'qubit'",
+                ty.span,
+                None,
+            )),
+        }
+    }
+
+    fn validate_array_elem_type(
+        &self,
+        val: &ConstVal,
+        elem_ty: ScalarType,
+        span: SourceSpan,
+    ) -> Result<(), Diagnostic> {
+        let ok = match elem_ty {
+            ScalarType::Int => matches!(val, ConstVal::Int(_) | ConstVal::Uint(_)),
+            ScalarType::Uint => {
+                matches!(val, ConstVal::Uint(_)) || matches!(val, ConstVal::Int(i) if *i >= 0)
+            }
+            ScalarType::Float | ScalarType::Angle => {
+                matches!(
+                    val,
+                    ConstVal::Float(_) | ConstVal::Angle(_) | ConstVal::Int(_) | ConstVal::Uint(_)
+                )
+            }
+            ScalarType::Bool => matches!(val, ConstVal::Bool(_) | ConstVal::Bit(_)),
+            ScalarType::Bit => matches!(
+                val,
+                ConstVal::Bit(_)
+                    | ConstVal::Bool(_)
+                    | ConstVal::BitString { .. }
+                    | ConstVal::Int(0 | 1)
+                    | ConstVal::Uint(0 | 1)
+            ),
+            ScalarType::Complex => matches!(
+                val,
+                ConstVal::Complex(..)
+                    | ConstVal::Float(_)
+                    | ConstVal::Angle(_)
+                    | ConstVal::Int(_)
+                    | ConstVal::Uint(_)
+            ),
+            ScalarType::Duration => matches!(val, ConstVal::Duration(_)),
+            ScalarType::Qubit => false,
+        };
+        if !ok {
+            return Err(self.err(
+                "E004",
+                format!(
+                    "array element type mismatch: expected {:?}, found {}",
+                    elem_ty,
+                    const_variant_name(val)
+                ),
+                span,
+                None,
+            ));
+        }
+        Ok(())
+    }
+
+    fn validate_array_shape(
+        &self,
+        val: &ConstVal,
+        dims: &[usize],
+        elem_ty: ScalarType,
+        span: SourceSpan,
+    ) -> Result<(), Diagnostic> {
+        let Some((&expected, rest)) = dims.split_first() else {
+            if matches!(val, ConstVal::Array(_)) {
+                return Err(self.err(
+                    "E004",
+                    "array initializer has more dimensions than declared",
+                    span,
+                    None,
+                ));
+            }
+            return self.validate_array_elem_type(val, elem_ty, span);
+        };
+        match val {
+            ConstVal::Array(items) => {
+                if items.len() != expected {
+                    return Err(self.err(
+                        "E004",
+                        format!(
+                            "array initializer length {} does not match declared dimension {}",
+                            items.len(),
+                            expected
+                        ),
+                        span,
+                        None,
+                    ));
+                }
+                for item in items {
+                    self.validate_array_shape(item, rest, elem_ty, span)?;
+                }
+                Ok(())
+            }
+            other => Err(self.err(
+                "E004",
+                format!(
+                    "expected array of length {expected}, found {}",
+                    const_variant_name(other)
+                ),
+                span,
+                None,
+            )),
+        }
+    }
+
+    fn validate_array_rank(
+        &self,
+        val: &ConstVal,
+        expected_rank: usize,
+        elem_ty: ScalarType,
+        span: SourceSpan,
+    ) -> Result<(), Diagnostic> {
+        if expected_rank == 0 {
+            if matches!(val, ConstVal::Array(_)) {
+                return Err(self.err(
+                    "E004",
+                    "array nesting depth exceeds declared '#dim'",
+                    span,
+                    None,
+                ));
+            }
+            return self.validate_array_elem_type(val, elem_ty, span);
+        }
+        match val {
+            ConstVal::Array(items) => {
+                for item in items {
+                    self.validate_array_rank(item, expected_rank - 1, elem_ty, span)?;
+                }
+                Ok(())
+            }
+            other => Err(self.err(
+                "E004",
+                format!(
+                    "expected array with {expected_rank} remaining dimension(s), found {}",
+                    const_variant_name(other)
+                ),
+                span,
+                None,
+            )),
+        }
+    }
+
+    fn validate_array_arg(
+        &self,
+        val: &ConstVal,
+        arr_ty: &ArrayType,
+        span: SourceSpan,
+    ) -> Result<(), Diagnostic> {
+        if !matches!(val, ConstVal::Array(_)) {
+            return Err(self.err(
+                "E004",
+                format!(
+                    "expected array argument, found {}",
+                    const_variant_name(val)
+                ),
+                span,
+                None,
+            ));
+        }
+        if let Some(dim_expr) = &arr_ty.dim_eq {
+            let rank = self.eval_const_i64(dim_expr, "array rank (#dim)")?;
+            if rank < 0 {
+                return Err(self.err(
+                    "E003",
+                    format!("array rank (#dim) must be non-negative, got {rank}"),
+                    dim_expr.span(),
+                    None,
+                ));
+            }
+            self.validate_array_rank(val, rank as usize, arr_ty.elem.scalar, span)
+        } else {
+            let dims = self.eval_array_dims(&arr_ty.dims)?;
+            self.validate_array_shape(val, &dims, arr_ty.elem.scalar, span)
+        }
+    }
+
     /// Folds a `def` return binding into a declaration LHS.
     /// - `ReturnBinding::Const(val)`: inserts into `const_env` (and `param_env`
     ///   when the value folds to a float).
@@ -1411,6 +1762,17 @@ impl<'a> Lowerer<'a> {
     ) -> Result<(), Diagnostic> {
         match binding {
             ReturnBinding::Const(val) => {
+                if matches!(
+                    self.const_env.get(&target.name.name),
+                    Some(ConstVal::Array(_))
+                ) {
+                    return Err(self.err(
+                        "E006",
+                        "runtime array mutation is not representable in the current IR",
+                        span,
+                        None,
+                    ));
+                }
                 if !target.indices.is_empty() {
                     return Err(self.err(
                         "E006",
@@ -1736,12 +2098,29 @@ impl<'a> Lowerer<'a> {
                 }
                 items.iter().map(|e| self.eval_const_val(e)).collect()
             }
-            ForIterable::Expr(e) => Err(self.err(
-                "E006",
-                "for-loop iterable must be a range '[start:stop]' or discrete set '{...}'",
-                e.span(),
-                None,
-            )),
+            ForIterable::Expr(e) => {
+                if let Ok(ConstVal::Array(items)) = self.eval_const_val(e) {
+                    if items.len() > self.limits.max_loop_iterations {
+                        return Err(self.err(
+                            "E007",
+                            format!(
+                                "array length {} exceeds max_loop_iterations ({})",
+                                items.len(),
+                                self.limits.max_loop_iterations
+                            ),
+                            span,
+                            None,
+                        ));
+                    }
+                    return Ok(items);
+                }
+                Err(self.err(
+                    "E006",
+                    "for-loop iterable must be a range '[start:stop]', discrete set '{...}', or compile-time array",
+                    e.span(),
+                    None,
+                ))
+            }
         }
     }
 
@@ -2249,10 +2628,17 @@ impl<'a> Lowerer<'a> {
                 ast::DefParameterType::CregLike { span, .. } => {
                     return Err(self.err(
                         "E006",
-                        "creg/qreg/array-reference subroutine arguments are deferred (Phase 2: arrays)",
+                        "creg/qreg subroutine arguments are deferred",
                         *span,
                         None,
                     ));
+                }
+                ast::DefParameterType::ArrayRef(arr_ty) => {
+                    let e = &param_exprs[pi];
+                    pi += 1;
+                    let val = self.eval_const_val(e)?;
+                    self.validate_array_arg(&val, arr_ty, e.span())?;
+                    pre_bound_scalars.push((formal.name.name.clone(), val));
                 }
             }
         }
@@ -2592,7 +2978,7 @@ impl<'a> Lowerer<'a> {
         Ok(current)
     }
 
-    fn select_elements<T: Copy>(
+    fn select_elements<T: Clone>(
         &self,
         elems: &[T],
         item: &IndexItem,
@@ -2600,6 +2986,11 @@ impl<'a> Lowerer<'a> {
         kind_label: &str,
     ) -> Result<Vec<T>, Diagnostic> {
         let len_i64 = elems.len() as i64;
+        let container_label = if kind_label == "array" {
+            "array"
+        } else {
+            "register"
+        };
         match item {
             IndexItem::Single(expr) => {
                 let idx = self.eval_const_i64(expr, &format!("{kind_label} index"))?;
@@ -2607,14 +2998,14 @@ impl<'a> Lowerer<'a> {
                     return Err(self.err(
                         "E003",
                         format!(
-                            "{kind_label} index {idx} out of bounds for register of length {}",
+                            "{kind_label} index {idx} out of bounds for {container_label} of length {}",
                             elems.len()
                         ),
                         expr.span(),
                         None,
                     ));
                 }
-                Ok(vec![elems[idx as usize]])
+                Ok(vec![elems[idx as usize].clone()])
             }
             IndexItem::Range(RangeExpr {
                 start,
@@ -2658,14 +3049,14 @@ impl<'a> Lowerer<'a> {
                             return Err(self.err(
                                 "E003",
                                 format!(
-                                    "{kind_label} slice index {cur} out of bounds for register of length {}",
+                                    "{kind_label} slice index {cur} out of bounds for {container_label} of length {}",
                                     elems.len()
                                 ),
                                 *rspan,
                                 None,
                             ));
                         }
-                        out.push(elems[cur as usize]);
+                        out.push(elems[cur as usize].clone());
                         cur += step_val;
                     }
                 } else {
@@ -2674,14 +3065,14 @@ impl<'a> Lowerer<'a> {
                             return Err(self.err(
                                 "E003",
                                 format!(
-                                    "{kind_label} slice index {cur} out of bounds for register of length {}",
+                                    "{kind_label} slice index {cur} out of bounds for {container_label} of length {}",
                                     elems.len()
                                 ),
                                 *rspan,
                                 None,
                             ));
                         }
-                        out.push(elems[cur as usize]);
+                        out.push(elems[cur as usize].clone());
                         cur += step_val;
                     }
                 }
@@ -2703,14 +3094,14 @@ impl<'a> Lowerer<'a> {
                         return Err(self.err(
                             "E003",
                             format!(
-                                "{kind_label} set index {idx} out of bounds for register of length {}",
+                                "{kind_label} set index {idx} out of bounds for {container_label} of length {}",
                                 elems.len()
                             ),
                             e.span(),
                             None,
                         ));
                     }
-                    out.push(elems[idx as usize]);
+                    out.push(elems[idx as usize].clone());
                 }
                 Ok(out)
             }
@@ -2868,7 +3259,8 @@ impl<'a> Lowerer<'a> {
                     ConstVal::Angle(_)
                     | ConstVal::Complex(..)
                     | ConstVal::Duration(_)
-                    | ConstVal::Stretch(_) => {
+                    | ConstVal::Stretch(_)
+                    | ConstVal::Array(_) => {
                         return Err(self.err(
                             "E004",
                             format!(
@@ -3114,7 +3506,8 @@ impl<'a> Lowerer<'a> {
             | ConstVal::Bit(_)
             | ConstVal::Complex(..)
             | ConstVal::Duration(_)
-            | ConstVal::Stretch(_) => Err(self.err(
+            | ConstVal::Stretch(_)
+            | ConstVal::Array(_) => Err(self.err(
                 "E003",
                 format!(
                     "{purpose} must be an integer constant, found {}",
@@ -3376,8 +3769,18 @@ impl<'a> Lowerer<'a> {
                         None,
                     ));
                 }
+                if callee.name == "sizeof" {
+                    return self.eval_sizeof(args, *span);
+                }
                 let val = self.eval_math_intrinsic(&callee.name, args, *span)?;
                 Ok(ConstVal::Float(val))
+            }
+            Expr::ArrayLiteral { elems, .. } => {
+                let mut items = Vec::with_capacity(elems.len());
+                for e in elems {
+                    items.push(self.eval_val(e, allow_runtime)?);
+                }
+                Ok(ConstVal::Array(items))
             }
             Expr::QuantumCall { span, .. } => Err(self.err(
                 "E006",
@@ -3418,47 +3821,52 @@ impl<'a> Lowerer<'a> {
                 if let (Expr::Ident(id), IndexItem::Single(idx_expr)) =
                     (target.as_ref(), index.as_ref())
                 {
-                    let wires = self.clbit_env.get(&id.name).ok_or_else(|| {
-                        self.err(
-                            "E004",
-                            format!("unbound classical bit register '{}'", id.name),
-                            id.span,
-                            None,
-                        )
-                    })?;
-                    let idx = self.eval_const_i64(idx_expr, "classical bit index")?;
-                    if idx < 0 || idx >= wires.len() as i64 {
-                        return Err(self.err(
-                            "E003",
-                            format!(
-                                "classical bit index {idx} out of bounds for register of length {}",
-                                wires.len()
-                            ),
-                            idx_expr.span(),
-                            None,
-                        ));
-                    }
-                    return match self.clbit_const_env.get(&wires[idx as usize]) {
-                        Some(&b) => Ok(ConstVal::Bool(b)),
-                        None => {
-                            if allow_runtime {
-                                return Ok(ConstVal::ClbitRead(wires[idx as usize]));
-                            }
-                            Err(self.err(
-                                "E006",
-                                "classical bit is not a compile-time constant",
-                                *span,
+                    if let Some(wires) = self.clbit_env.get(&id.name) {
+                        let idx = self.eval_const_i64(idx_expr, "classical bit index")?;
+                        if idx < 0 || idx >= wires.len() as i64 {
+                            return Err(self.err(
+                                "E003",
+                                format!(
+                                    "classical bit index {idx} out of bounds for register of length {}",
+                                    wires.len()
+                                ),
+                                idx_expr.span(),
                                 None,
-                            ))
+                            ));
                         }
-                    };
+                        return match self.clbit_const_env.get(&wires[idx as usize]) {
+                            Some(&b) => Ok(ConstVal::Bool(b)),
+                            None => {
+                                if allow_runtime {
+                                    return Ok(ConstVal::ClbitRead(wires[idx as usize]));
+                                }
+                                Err(self.err(
+                                    "E006",
+                                    "classical bit is not a compile-time constant",
+                                    *span,
+                                    None,
+                                ))
+                            }
+                        };
+                    }
                 }
-                Err(self.err(
-                    "E006",
-                    "expression cannot be evaluated as a compile-time constant",
-                    *span,
-                    None,
-                ))
+                // Compile-time array indexing (handles chained `a[i][j]` and desugared `a[i, j]`).
+                let base = self.eval_val(target, allow_runtime)?;
+                match base {
+                    ConstVal::Array(elems) => {
+                        let selected = self.select_elements(&elems, index, *span, "array")?;
+                        match index.as_ref() {
+                            IndexItem::Single(_) => Ok(selected.into_iter().next().unwrap()),
+                            IndexItem::Range(_) | IndexItem::Set(_) => Ok(ConstVal::Array(selected)),
+                        }
+                    }
+                    other => Err(self.err(
+                        "E004",
+                        format!("cannot index a {} value", const_variant_name(&other)),
+                        *span,
+                        None,
+                    )),
+                }
             }
             Expr::Cast {
                 ty,
@@ -3581,8 +3989,29 @@ impl<'a> Lowerer<'a> {
                         None,
                     ));
                 }
+                if callee.name == "sizeof" {
+                    let val = self.eval_sizeof(args, *span)?;
+                    return Ok(ParamExpr::Const(val.as_f64().unwrap()));
+                }
                 let val = self.eval_math_intrinsic(&callee.name, args, *span)?;
                 ParamExpr::Const(val)
+            }
+            Expr::Index { span, .. } => {
+                let val = self.eval_const_val(expr)?;
+                match val.as_f64() {
+                    Some(f) => ParamExpr::Const(f),
+                    None => {
+                        return Err(self.err(
+                            "E004",
+                            format!(
+                                "indexed {} value cannot be used as a gate parameter",
+                                const_variant_name(&val)
+                            ),
+                            *span,
+                            None,
+                        ))
+                    }
+                }
             }
             Expr::QuantumCall { span, .. } => {
                 return Err(self.err(
@@ -3638,6 +4067,72 @@ impl<'a> Lowerer<'a> {
             }
         };
         Ok(raw.simplify())
+    }
+
+    fn eval_sizeof(&self, args: &[Expr], span: SourceSpan) -> Result<ConstVal, Diagnostic> {
+        if args.is_empty() || args.len() > 2 {
+            return Err(self.err(
+                "E004",
+                format!("sizeof expects 1 or 2 arguments, got {}", args.len()),
+                span,
+                None,
+            ));
+        }
+        let arr = self.eval_const_val(&args[0])?;
+        let dim = if args.len() == 2 {
+            self.eval_const_i64(&args[1], "sizeof dimension")?
+        } else {
+            0
+        };
+        if dim < 0 {
+            return Err(self.err(
+                "E003",
+                format!("sizeof dimension must be non-negative, got {dim}"),
+                args[1].span(),
+                None,
+            ));
+        }
+        let target_dim = dim as usize;
+        let mut cur = &arr;
+        for step in 0..=target_dim {
+            match cur {
+                ConstVal::Array(items) => {
+                    if step == target_dim {
+                        return Ok(ConstVal::Int(items.len() as i64));
+                    }
+                    if let Some(first) = items.first() {
+                        cur = first;
+                    } else {
+                        return Err(self.err(
+                            "E003",
+                            format!("sizeof dimension {dim} cannot be determined for empty array"),
+                            span,
+                            None,
+                        ));
+                    }
+                }
+                other => {
+                    if step == 0 {
+                        return Err(self.err(
+                            "E004",
+                            format!(
+                                "sizeof expects an array argument, found {}",
+                                const_variant_name(other)
+                            ),
+                            args[0].span(),
+                            None,
+                        ));
+                    }
+                    return Err(self.err(
+                        "E003",
+                        format!("sizeof dimension {dim} exceeds array dimensionality"),
+                        span,
+                        None,
+                    ));
+                }
+            }
+        }
+        unreachable!()
     }
 
     fn eval_math_intrinsic(
@@ -3782,6 +4277,14 @@ impl<'a> Lowerer<'a> {
             )),
         }
     }
+}
+
+fn build_zero_array(dims: &[usize], default_elem: &ConstVal) -> ConstVal {
+    let Some((&first, rest)) = dims.split_first() else {
+        return default_elem.clone();
+    };
+    let inner = build_zero_array(rest, default_elem);
+    ConstVal::Array(vec![inner; first])
 }
 
 fn invert_instruction_sequence(instrs: &mut [Instruction]) {

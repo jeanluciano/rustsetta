@@ -496,3 +496,64 @@ def test_qiskit_rejects_new_condition_kinds():
         rustsetta.build_qiskit_circuit(
             'OPENQASM 3.0;\ninclude "stdgates.inc";\nqubit[2] q;\nbit[2] c;\nc = measure q;\nif (c < 3) { x q[0]; }\n'
         )
+
+
+# ---------------------------------------------------------------------------
+# Phase 2: compile-time arrays & ConstVal::Array
+# ---------------------------------------------------------------------------
+
+
+def test_compile_time_arrays_lower_and_emit_to_backends():
+    qasm = """
+        OPENQASM 3.0;
+        include "stdgates.inc";
+        array[float[64], 2, 2] angles = {{pi / 2, pi / 4}, {pi / 8, pi}};
+        qubit[2] q;
+        rz(angles[0][0]) q[0];
+        rx(angles[1, 1]) q[1];
+    """
+    ir = rustsetta.compile(qasm)
+    assert len(ir["instructions"]) == 2
+    assert ir["instructions"][0]["name"] == "rz"
+    assert ir["instructions"][1]["name"] == "rx"
+
+    circ = rustsetta.build_cirq_circuit(qasm)
+    assert len(list(circ.all_operations())) == 2
+
+    qc = rustsetta.build_qiskit_circuit(qasm)
+    assert len(qc.data) == 2
+
+
+def test_output_array_serializes_const_val_array():
+    qasm = """
+        OPENQASM 3.0;
+        array[int[32], 2] a = {1, 2};
+        output array[int[32], 2] a;
+    """
+    ir = rustsetta.compile(qasm)
+    assert ir["instructions"] == [
+        {
+            "op": "output",
+            "name": "a",
+            "value": {
+                "kind": "array",
+                "items": [
+                    {"kind": "int", "value": 1},
+                    {"kind": "int", "value": 2},
+                ],
+            },
+        }
+    ]
+
+
+def test_arrays_example_parses_cleanly_and_defers_on_mutation():
+    from pathlib import Path
+
+    src = (Path(__file__).parent / "spec/examples/arrays.qasm").read_text()
+    with pytest.raises(rustsetta.QasmError) as exc_info:
+        rustsetta.compile(src)
+    msg = str(exc_info.value)
+    assert "E001" not in msg, f"unexpected syntax error in arrays.qasm: {msg}"
+    assert "E006" in msg
+    assert "array mutation" in msg
+

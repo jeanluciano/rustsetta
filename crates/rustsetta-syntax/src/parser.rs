@@ -272,6 +272,7 @@ impl Parser {
             | TokenKind::Bool
             | TokenKind::DurationKw
             | TokenKind::Complex => self.parse_classical_decl(false),
+            TokenKind::Array | TokenKind::Readonly | TokenKind::Mutable => self.parse_array_decl(),
             TokenKind::Input => self.parse_input_decl(),
             TokenKind::Let => self.parse_alias_decl(),
             TokenKind::Gate => self.parse_gate_decl(),
@@ -480,9 +481,82 @@ impl Parser {
         })
     }
 
+    fn parse_array_type(&mut self) -> Result<ArrayType, ()> {
+        let start_span = self.peek().span;
+        let readonly = if self.eat(&TokenKind::Readonly).is_some() {
+            true
+        } else {
+            let _ = self.eat(&TokenKind::Mutable);
+            false
+        };
+        self.expect(&TokenKind::Array)?;
+        self.expect(&TokenKind::LBracket)?;
+        let elem = self.parse_type_spec()?;
+        if elem.scalar == ScalarType::Qubit {
+            self.errors.push(SyntaxError {
+                message: "array element type must be a scalar type, not 'qubit'".to_string(),
+                span: elem.span,
+                hint: None,
+            });
+            return Err(());
+        }
+        self.expect(&TokenKind::Comma)?;
+
+        let (dims, dim_eq) = if self.eat(&TokenKind::Dim).is_some() {
+            self.expect(&TokenKind::Assign)?;
+            let expr = self.parse_expr()?;
+            (Vec::new(), Some(expr))
+        } else {
+            let mut dims = Vec::new();
+            loop {
+                dims.push(self.parse_expr()?);
+                if self.eat(&TokenKind::Comma).is_none() {
+                    break;
+                }
+                if matches!(self.peek_kind(), TokenKind::RBracket) {
+                    break;
+                }
+            }
+            (dims, None)
+        };
+        let rbrack = self.expect(&TokenKind::RBracket)?;
+        Ok(ArrayType {
+            elem,
+            dims,
+            readonly,
+            dim_eq,
+            span: start_span.merge(rbrack.span),
+        })
+    }
+
+    fn parse_array_decl(&mut self) -> Result<Stmt, ()> {
+        let ty = self.parse_array_type()?;
+        let name = self.expect_ident()?;
+        let init = if self.eat(&TokenKind::Assign).is_some() {
+            Some(self.parse_expr()?)
+        } else {
+            None
+        };
+        let semi = self.expect(&TokenKind::Semi)?;
+        Ok(Stmt::ArrayDecl {
+            span: ty.span.merge(semi.span),
+            ty,
+            name,
+            init,
+        })
+    }
+
+    fn parse_io_type(&mut self) -> Result<IoType, ()> {
+        if matches!(self.peek_kind(), TokenKind::Array) {
+            Ok(IoType::Array(self.parse_array_type()?))
+        } else {
+            Ok(IoType::Scalar(self.parse_type_spec()?))
+        }
+    }
+
     fn parse_input_decl(&mut self) -> Result<Stmt, ()> {
         let kw = self.bump();
-        let ty = self.parse_type_spec()?;
+        let ty = self.parse_io_type()?;
         let name = self.expect_ident()?;
         let semi = self.expect(&TokenKind::Semi)?;
         Ok(Stmt::InputDecl {
@@ -886,7 +960,7 @@ impl Parser {
 
     fn parse_output_decl(&mut self) -> Result<Stmt, ()> {
         let kw = self.bump(); // output
-        let ty = self.parse_type_spec()?;
+        let ty = self.parse_io_type()?;
         let name = self.expect_ident()?;
         let semi = self.expect(&TokenKind::Semi)?;
         Ok(Stmt::OutputDecl {
@@ -1156,16 +1230,20 @@ impl Parser {
                     span: start.merge(end_span),
                 });
             }
+            TokenKind::Readonly | TokenKind::Mutable | TokenKind::Array => {
+                DefParameterType::ArrayRef(self.parse_array_type()?)
+            }
             _ => {
-                // arrayReferenceType (readonly/mutable array[...]) — Phase 2. The
-                // current lexer has no `readonly`/`mutable`/`array` keywords, so this
-                // arm is effectively unreachable in Phase 1; it exists so the parser
-                // degrades gracefully instead of mis-parsing. Lowering rejects it.
-                let ident = self.expect_ident()?;
-                DefParameterType::CregLike {
-                    span: ident.span,
-                    name: ident,
-                }
+                let found = self.peek().clone();
+                self.errors.push(SyntaxError {
+                    message: format!(
+                        "expected parameter type, found {}",
+                        found.kind.description()
+                    ),
+                    span: found.span,
+                    hint: None,
+                });
+                return Err(());
             }
         };
         let ident = self.expect_ident()?; // the parameter's own name
@@ -1259,11 +1337,29 @@ impl Parser {
                 }
                 Ok(ExternArgument::Creg { name, span: start })
             }
+            TokenKind::Readonly | TokenKind::Mutable | TokenKind::Array => {
+                let ty = self.parse_array_type()?;
+                let mut end_span = ty.span;
+                if matches!(self.peek_kind(), TokenKind::Ident(_)) {
+                    let id = self.expect_ident()?;
+                    end_span = id.span;
+                }
+                Ok(ExternArgument::ArrayRef {
+                    ty,
+                    span: start.merge(end_span),
+                })
+            }
             _ => {
-                // arrayReferenceType — Phase 2. Unreachable with the current lexer
-                // (no `readonly`/`mutable`/`array` keywords); keep for graceful
-                // degradation. Lowering rejects it.
-                Ok(ExternArgument::ArrayRef { span: start })
+                let found = self.peek().clone();
+                self.errors.push(SyntaxError {
+                    message: format!(
+                        "expected extern argument type, found {}",
+                        found.kind.description()
+                    ),
+                    span: found.span,
+                    hint: None,
+                });
+                Err(())
             }
         }
     }
@@ -1386,9 +1482,9 @@ impl Parser {
         let mut end_span = name.span;
         let mut indices = Vec::new();
         while self.eat(&TokenKind::LBracket).is_some() {
-            let (item, rbrack_span) = self.parse_index_item_until_rbracket()?;
+            let (items, rbrack_span) = self.parse_index_items_until_rbracket()?;
             end_span = rbrack_span;
-            indices.push(item);
+            indices.extend(items);
         }
         Ok(IndexedTarget {
             span: name.span.merge(end_span),
@@ -1397,29 +1493,52 @@ impl Parser {
         })
     }
 
-    fn parse_index_item_until_rbracket(&mut self) -> Result<(IndexItem, SourceSpan), ()> {
-        let start_span = self.peek().span;
+    /// Parses `indexOperator` contents after `[` through the closing `]`:
+    /// either a discrete `{...}` set or a comma-separated list of expressions
+    /// and ranges (with optional trailing comma).
+    fn parse_index_items_until_rbracket(&mut self) -> Result<(Vec<IndexItem>, SourceSpan), ()> {
         if matches!(self.peek_kind(), TokenKind::LBrace) {
             let set = self.parse_discrete_set()?;
             let rbrack = self.expect(&TokenKind::RBracket)?;
-            return Ok((IndexItem::Set(set), rbrack.span));
+            return Ok((vec![IndexItem::Set(set)], rbrack.span));
         }
 
-        if self.eat(&TokenKind::Colon).is_some() {
-            let range = self.parse_range_tail(start_span, None, &TokenKind::RBracket)?;
-            let end = range.span;
-            return Ok((IndexItem::Range(range), end));
+        let mut items = Vec::new();
+        loop {
+            let item_start = self.peek().span;
+            if let Some(colon) = self.eat(&TokenKind::Colon) {
+                let range = self.parse_range_tail_inner(
+                    item_start,
+                    colon.span,
+                    None,
+                    true,
+                    &TokenKind::RBracket,
+                )?;
+                items.push(IndexItem::Range(range));
+            } else {
+                let first = self.parse_expr()?;
+                if let Some(colon) = self.eat(&TokenKind::Colon) {
+                    let range = self.parse_range_tail_inner(
+                        first.span(),
+                        colon.span,
+                        Some(first),
+                        true,
+                        &TokenKind::RBracket,
+                    )?;
+                    items.push(IndexItem::Range(range));
+                } else {
+                    items.push(IndexItem::Single(first));
+                }
+            }
+            if self.eat(&TokenKind::Comma).is_none() {
+                break;
+            }
+            if matches!(self.peek_kind(), TokenKind::RBracket) {
+                break;
+            }
         }
-
-        let first = self.parse_expr()?;
-        if self.eat(&TokenKind::Colon).is_some() {
-            let range = self.parse_range_tail(first.span(), Some(first), &TokenKind::RBracket)?;
-            let end = range.span;
-            Ok((IndexItem::Range(range), end))
-        } else {
-            let rbrack = self.expect(&TokenKind::RBracket)?;
-            Ok((IndexItem::Single(first), rbrack.span))
-        }
+        let rbrack = self.expect(&TokenKind::RBracket)?;
+        Ok((items, rbrack.span))
     }
 
     fn parse_range_after_lbracket(
@@ -1427,12 +1546,12 @@ impl Parser {
         start_span: SourceSpan,
         closing: &TokenKind,
     ) -> Result<RangeExpr, ()> {
-        if self.eat(&TokenKind::Colon).is_some() {
-            self.parse_range_tail(start_span, None, closing)
+        if let Some(colon) = self.eat(&TokenKind::Colon) {
+            self.parse_range_tail(start_span, colon.span, None, closing)
         } else {
             let first = self.parse_expr()?;
-            self.expect(&TokenKind::Colon)?;
-            self.parse_range_tail(start_span, Some(first), closing)
+            let colon = self.expect(&TokenKind::Colon)?;
+            self.parse_range_tail(start_span, colon.span, Some(first), closing)
         }
     }
 
@@ -1440,19 +1559,43 @@ impl Parser {
     fn parse_range_tail(
         &mut self,
         start_span: SourceSpan,
+        colon_span: SourceSpan,
         first: Option<Expr>,
         closing: &TokenKind,
     ) -> Result<RangeExpr, ()> {
-        let second = if self.peek_kind() != closing && !matches!(self.peek_kind(), TokenKind::Colon)
-        {
-            Some(self.parse_expr()?)
+        let mut range = self.parse_range_tail_inner(start_span, colon_span, first, false, closing)?;
+        let end_tok = self.expect(closing)?;
+        range.span = start_span.merge(end_tok.span);
+        Ok(range)
+    }
+
+    /// Parses `<second>? ( ':' <third>? )?` after the first `:` without consuming the delimiter.
+    fn parse_range_tail_inner(
+        &mut self,
+        start_span: SourceSpan,
+        colon_span: SourceSpan,
+        first: Option<Expr>,
+        stop_at_comma: bool,
+        closing: &TokenKind,
+    ) -> Result<RangeExpr, ()> {
+        let at_end = |kind: &TokenKind| {
+            kind == closing || (stop_at_comma && matches!(kind, TokenKind::Comma))
+        };
+        let mut end_span = colon_span;
+        let second = if !at_end(self.peek_kind()) && !matches!(self.peek_kind(), TokenKind::Colon) {
+            let e = self.parse_expr()?;
+            end_span = e.span();
+            Some(e)
         } else {
             None
         };
 
-        let (step, stop) = if self.eat(&TokenKind::Colon).is_some() {
-            let third = if self.peek_kind() != closing {
-                Some(self.parse_expr()?)
+        let (step, stop) = if let Some(c2) = self.eat(&TokenKind::Colon) {
+            end_span = c2.span;
+            let third = if !at_end(self.peek_kind()) {
+                let e = self.parse_expr()?;
+                end_span = e.span();
+                Some(e)
             } else {
                 None
             };
@@ -1461,12 +1604,11 @@ impl Parser {
             (None, second)
         };
 
-        let end_tok = self.expect(closing)?;
         Ok(RangeExpr {
             start: first,
             step,
             stop,
-            span: start_span.merge(end_tok.span),
+            span: start_span.merge(end_span),
         })
     }
 
@@ -1500,20 +1642,22 @@ impl Parser {
         let mut lhs = self.parse_prefix_expr()?;
 
         loop {
-            // Postfix array indexing inside expressions: `c[0] == 1`
+            // Postfix array indexing inside expressions: `c[0] == 1`, `a[i][j]`, `a[i, j]`
             if matches!(self.peek_kind(), TokenKind::LBracket) {
                 let l_bp = 25;
                 if l_bp < min_bp {
                     break;
                 }
                 self.bump(); // [
-                let (idx_item, rbrack_span) = self.parse_index_item_until_rbracket()?;
-                let span = lhs.span().merge(rbrack_span);
-                lhs = Expr::Index {
-                    target: Box::new(lhs),
-                    index: Box::new(idx_item),
-                    span,
-                };
+                let (idx_items, rbrack_span) = self.parse_index_items_until_rbracket()?;
+                for idx_item in idx_items {
+                    let span = lhs.span().merge(rbrack_span);
+                    lhs = Expr::Index {
+                        target: Box::new(lhs),
+                        index: Box::new(idx_item),
+                        span,
+                    };
+                }
                 continue;
             }
 
@@ -1608,6 +1752,7 @@ impl Parser {
                 self.expect(&TokenKind::RParen)?;
                 Ok(inner)
             }
+            TokenKind::LBrace => self.parse_array_literal(),
             TokenKind::Ident(name) => {
                 self.bump();
                 let ident = Ident {
@@ -1697,6 +1842,27 @@ impl Parser {
                 Err(())
             }
         }
+    }
+
+    fn parse_array_literal(&mut self) -> Result<Expr, ()> {
+        let lbrace = self.expect(&TokenKind::LBrace)?;
+        let mut elems = Vec::new();
+        if !matches!(self.peek_kind(), TokenKind::RBrace) {
+            loop {
+                elems.push(self.parse_expr()?);
+                if self.eat(&TokenKind::Comma).is_none() {
+                    break;
+                }
+                if matches!(self.peek_kind(), TokenKind::RBrace) {
+                    break;
+                }
+            }
+        }
+        let rbrace = self.expect(&TokenKind::RBrace)?;
+        Ok(Expr::ArrayLiteral {
+            elems,
+            span: lbrace.span.merge(rbrace.span),
+        })
     }
 }
 

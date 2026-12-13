@@ -33,6 +33,7 @@ in
     pkg-config
     openssl
     patchelf
+    elan
   ];
 
   # Ensure manylinux wheels (Qiskit Rust extensions, NumPy, SciPy) locate libstdc++ & libz
@@ -46,6 +47,9 @@ in
       cargo test
       maturin develop
       pytest -v
+    '';
+    verify-lean.exec = ''
+      (cd verification && lake build)
     '';
   };
 
