@@ -299,8 +299,8 @@ def test_to_stim_rejects_toffoli():
     """
     with pytest.raises(rustsetta.QasmError):
         rustsetta.to_stim(qasm)
-    # Even with the flag set, we still reject (no decomposer yet).
-    with pytest.raises(rustsetta.QasmError):
+    # The dead allow_non_clifford_toffoli flag was removed cleanly.
+    with pytest.raises(TypeError):
         rustsetta.to_stim(qasm, allow_non_clifford_toffoli=True)
 
 
@@ -487,11 +487,21 @@ def test_cirq_rejects_intcmp_condition():
         )
 
 
-def test_qiskit_rejects_new_condition_kinds():
-    with pytest.raises(rustsetta.QasmError):
-        rustsetta.build_qiskit_circuit(
-            'OPENQASM 3.0;\ninclude "stdgates.inc";\nqubit[2] q;\nbit[2] c;\nc = measure q;\nif (c[0] && c[1]) { x q[0]; }\n'
+def test_qiskit_supports_boolean_conditions_and_rejects_intcmp():
+    for cond in ["!c[0]", "c[0] && c[1]", "c[0] || c[1]", "!(c[0] && c[1])", "(c == 2) || c[0]"]:
+        qc = rustsetta.build_qiskit_circuit(
+            f'OPENQASM 3.0;\ninclude "stdgates.inc";\nqubit[2] q;\nbit[2] c;\nc = measure q;\nif ({cond}) {{ x q[0]; }}\n'
         )
+        assert any(inst.operation.name == "if_else" for inst in qc.data), cond
+
+    # Nested if/else referencing a named classical register must preserve cregs.
+    nested = rustsetta.build_qiskit_circuit(
+        'OPENQASM 3.0;\ninclude "stdgates.inc";\nqubit[2] q;\nbit[2] c;\nc = measure q;\n'
+        'if (c[0]) { if (c == 3) { x q[1]; } }\n'
+    )
+    assert any(inst.operation.name == "if_else" for inst in nested.data)
+
+    # Relational IntCmp remains rejected cleanly with QasmError.
     with pytest.raises(rustsetta.QasmError):
         rustsetta.build_qiskit_circuit(
             'OPENQASM 3.0;\ninclude "stdgates.inc";\nqubit[2] q;\nbit[2] c;\nc = measure q;\nif (c < 3) { x q[0]; }\n'

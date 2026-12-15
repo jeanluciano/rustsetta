@@ -292,4 +292,40 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn schedules_post_ifelse_measurement_strictly_after_conditional() {
+        let v = emit(
+            r#"
+            OPENQASM 3.0;
+            include "stdgates.inc";
+            qubit[3] q;
+            bit[3] c;
+            x q[0];
+            c[0] = measure q[0];
+            c[1] = measure q[1];
+            if (c[0] && !c[1]) {
+                x q[2];
+            }
+            c[2] = measure q[2];
+            "#,
+        );
+        let moments = v["moments"].as_array().unwrap();
+        let mut cc_moment = None;
+        let mut meas2_moment = None;
+        for (idx, m) in moments.iter().enumerate() {
+            for op in m["operations"].as_array().unwrap() {
+                if op["cirq_type"] == "ClassicallyControlledOperation" {
+                    cc_moment = Some(idx);
+                }
+                if op["gate"]["cirq_type"] == "MeasurementGate" && op["gate"]["key"] == "c[2]" {
+                    meas2_moment = Some(idx);
+                }
+            }
+        }
+        assert!(
+            cc_moment.is_some() && meas2_moment.is_some() && meas2_moment > cc_moment,
+            "expected c[2] measurement strictly after IfElse, got cc={cc_moment:?}, meas2={meas2_moment:?}"
+        );
+    }
 }

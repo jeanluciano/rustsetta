@@ -97,13 +97,6 @@ impl CausalScheduler {
             *slot = (*slot).max(m + 1);
         }
     }
-
-    fn advance_clbit(&mut self, c: ClbitId, m: usize) {
-        if let Some(slot) = self.clbit_frontier.get_mut(c as usize) {
-            *slot = (*slot).max(m + 1);
-        }
-    }
-
 }
 
 /// Schedules a block of instructions, returning moments relative to the block's base (0).
@@ -154,31 +147,24 @@ pub fn schedule_block(
                 else_body,
                 ..
             } => {
-                let clbits = condition.referenced_clbits();
-                // The IfElse reads classical bits; it must wait for those measurements.
-                let m = scheduler.compute_moment(&[], &clbits);
-                // Schedule both bodies recursively to advance wire frontiers for causality
-                // (so later operations respect the IfElse's qubit/clbit usage), but do NOT
-                // merge their ops into the parent moments: the bodies are emitted exclusively
-                // inside the ClassicallyControlledOperation by the emitter.
-                schedule_block(scheduler, then_body);
-                schedule_block(scheduler, else_body);
-                // Record the IfElse op itself at its condition moment.
+                let mut qubits = Vec::new();
+                let mut clbits = condition.referenced_clbits();
+                collect_block_wires(then_body, &mut qubits, &mut clbits);
+                collect_block_wires(else_body, &mut qubits, &mut clbits);
+                // Wait for both condition measurements and any prior operations on branch
+                // wires, then advance every touched wire past moment `m` so later ops
+                // (like measuring a branch-modified qubit) never overtake the IfElse.
+                let m = scheduler.place(&qubits, &clbits);
                 push_op(&mut moments, m, instruction.clone());
-                for &c in &clbits {
-                    scheduler.advance_clbit(c, m);
-                }
             }
             Instruction::While {
                 condition, body, ..
             } => {
-                let clbits = condition.referenced_clbits();
-                let m = scheduler.compute_moment(&[], &clbits);
-                schedule_block(scheduler, body);
+                let mut qubits = Vec::new();
+                let mut clbits = condition.referenced_clbits();
+                collect_block_wires(body, &mut qubits, &mut clbits);
+                let m = scheduler.place(&qubits, &clbits);
                 push_op(&mut moments, m, instruction.clone());
-                for &c in &clbits {
-                    scheduler.advance_clbit(c, m);
-                }
             }
             Instruction::Switch {
                 selector,
@@ -186,18 +172,16 @@ pub fn schedule_block(
                 default,
                 ..
             } => {
-                let clbits = selector.referenced_clbits();
-                let m = scheduler.compute_moment(&[], &clbits);
+                let mut qubits = Vec::new();
+                let mut clbits = selector.referenced_clbits();
                 for case in cases {
-                    schedule_block(scheduler, &case.body);
+                    collect_block_wires(&case.body, &mut qubits, &mut clbits);
                 }
                 if let Some(d) = default {
-                    schedule_block(scheduler, d);
+                    collect_block_wires(d, &mut qubits, &mut clbits);
                 }
+                let m = scheduler.place(&qubits, &clbits);
                 push_op(&mut moments, m, instruction.clone());
-                for &c in &clbits {
-                    scheduler.advance_clbit(c, m);
-                }
             }
             Instruction::PulseDefcal { qubits, .. } => {
                 let m = scheduler.place(qubits, &[]);
@@ -219,6 +203,70 @@ pub fn schedule_block(
     }
 
     moments
+}
+
+fn collect_block_wires(
+    instrs: &[Instruction],
+    qubits: &mut Vec<QubitId>,
+    clbits: &mut Vec<ClbitId>,
+) {
+    for instr in instrs {
+        match instr {
+            Instruction::Gate { qubits: qs, .. }
+            | Instruction::Barrier { qubits: qs, .. }
+            | Instruction::Delay { qubits: qs, .. }
+            | Instruction::PulseDefcal { qubits: qs, .. } => {
+                qubits.extend_from_slice(qs);
+            }
+            Instruction::Measure { qubit, clbit, .. } => {
+                qubits.push(*qubit);
+                if let Some(c) = clbit {
+                    clbits.push(*c);
+                }
+            }
+            Instruction::Reset { qubit, .. } => {
+                qubits.push(*qubit);
+            }
+            Instruction::IfElse {
+                condition,
+                then_body,
+                else_body,
+                ..
+            } => {
+                clbits.extend(condition.referenced_clbits());
+                collect_block_wires(then_body, qubits, clbits);
+                collect_block_wires(else_body, qubits, clbits);
+            }
+            Instruction::While {
+                condition, body, ..
+            } => {
+                clbits.extend(condition.referenced_clbits());
+                collect_block_wires(body, qubits, clbits);
+            }
+            Instruction::Switch {
+                selector,
+                cases,
+                default,
+                ..
+            } => {
+                clbits.extend(selector.referenced_clbits());
+                for case in cases {
+                    collect_block_wires(&case.body, qubits, clbits);
+                }
+                if let Some(d) = default {
+                    collect_block_wires(d, qubits, clbits);
+                }
+            }
+            Instruction::Box { body, .. } => {
+                collect_block_wires(body, qubits, clbits);
+            }
+            Instruction::Nop { .. }
+            | Instruction::End { .. }
+            | Instruction::Output { .. }
+            | Instruction::DefcalGrammar { .. }
+            | Instruction::CalBlock { .. } => {}
+        }
+    }
 }
 
 fn push_op(moments: &mut Vec<Vec<ScheduledOp>>, m: usize, instruction: Instruction) {

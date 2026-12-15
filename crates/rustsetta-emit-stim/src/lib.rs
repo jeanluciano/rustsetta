@@ -25,7 +25,7 @@
 //! * symbolic / unbound parameters,
 //! * residual `ctrl @` modifiers on gates that are not already 2-qubit,
 //! * 3-qubit Toffoli-family gates (`ccx`/`cswap`/`ccz`) — Stim lacks these primitives
-//!   and this crate does not decompose them (see [`StimEmitOptions`]),
+//!   and this crate does not decompose them,
 //! * classical branching (`IfElse`) — Stim uses Pauli feedback / `MR` instead.
 //!
 //! Clifford rotations *are* accepted when their angle is an exact multiple of π/2:
@@ -89,39 +89,7 @@ pub enum StimEmitError {
     UnsupportedConstruct(String),
 }
 
-/// Options controlling Stim emission behaviour.
-#[derive(Debug, Clone, Copy)]
-pub struct StimEmitOptions {
-    /// Reserved for a future Toffoli decomposer.
-    ///
-    /// Currently both branches reject `ccx`/`cswap`/`ccz`: Stim lacks these
-    /// primitives and this emitter does not decompose them. When a decomposer
-    /// is added, this flag gates whether it runs.
-    pub allow_non_clifford_toffoli: bool,
-}
-
-impl Default for StimEmitOptions {
-    fn default() -> Self {
-        Self {
-            allow_non_clifford_toffoli: false,
-        }
-    }
-}
-
 /// Lowers a Clifford-only [`CircuitIr`] to a Stim ASCII circuit string.
-///
-/// Uses [`StimEmitOptions::default`] (rejects Toffoli-family gates).
-///
-/// # Errors
-///
-/// Returns [`StimEmitError::NonCliffordGate`] for any gate outside the Clifford group,
-/// [`StimEmitError::SymbolicParam`] for unbound parameters, and
-/// [`StimEmitError::UnsupportedControlFlow`] for classical branching.
-pub fn to_stim_circuit(ir: &CircuitIr) -> Result<String, StimEmitError> {
-    to_stim_circuit_with(ir, &StimEmitOptions::default())
-}
-
-/// Lowers a Clifford-only [`CircuitIr`] to a Stim ASCII circuit string with custom options.
 ///
 /// Emits one instruction per line in Stim's format. `measure` immediately followed by
 /// `reset` on the same qubit is fused into Stim's `MR` (measure-and-reset), the
@@ -129,11 +97,11 @@ pub fn to_stim_circuit(ir: &CircuitIr) -> Result<String, StimEmitError> {
 ///
 /// # Errors
 ///
-/// See [`to_stim_circuit`].
-pub fn to_stim_circuit_with(
-    ir: &CircuitIr,
-    opts: &StimEmitOptions,
-) -> Result<String, StimEmitError> {
+/// Returns [`StimEmitError::NonCliffordGate`] for any gate outside the Clifford group,
+/// [`StimEmitError::SymbolicParam`] for unbound parameters,
+/// [`StimEmitError::UnsupportedControlFlow`] for classical branching, and
+/// [`StimEmitError::UnsupportedConstruct`] for non-Clifford IR metadata nodes.
+pub fn to_stim_circuit(ir: &CircuitIr) -> Result<String, StimEmitError> {
     let instrs = &ir.instructions;
     let mut out = String::new();
     let mut i = 0;
@@ -173,7 +141,7 @@ pub fn to_stim_circuit_with(
                 modifiers,
                 ..
             } => {
-                emit_clifford_gate(name, params, qubits, modifiers, opts, &mut out)?;
+                emit_clifford_gate(name, params, qubits, modifiers, &mut out)?;
                 i += 1;
             }
             Instruction::IfElse { .. } => return Err(StimEmitError::UnsupportedControlFlow),
@@ -240,7 +208,6 @@ fn emit_clifford_gate(
     params: &[ParamExpr],
     qubits: &[u32],
     modifiers: &GateModifiers,
-    opts: &StimEmitOptions,
     out: &mut String,
 ) -> Result<(), StimEmitError> {
     // Controlled Cliffords (e.g. `ctrl @ x`) are already atomic `cx` in the IR.
@@ -349,10 +316,8 @@ fn emit_clifford_gate(
                     "ISWAP"
                 }
             }
-            // Stim lacks these primitives and we do not decompose them.
-            // `allow_non_clifford_toffoli` is reserved for a future decomposer.
+            // Stim lacks these 3-qubit primitives and we do not decompose them.
             "ccx" | "cswap" | "ccz" => {
-                let _ = opts; // reserved; both branches reject for now
                 return Err(StimEmitError::NonCliffordGate(name.to_string()));
             }
             _ => return Err(StimEmitError::NonCliffordGate(name.to_string())),
@@ -471,15 +436,6 @@ mod tests {
         assert!(
             matches!(err, StimEmitError::NonCliffordGate(_)),
             "expected NonCliffordGate, got: {err:?}"
-        );
-        // Even with the flag set, we still reject (no decomposer yet).
-        let opts = StimEmitOptions {
-            allow_non_clifford_toffoli: true,
-        };
-        let err2 = to_stim_circuit_with(&ir, &opts).unwrap_err();
-        assert!(
-            matches!(err2, StimEmitError::NonCliffordGate(_)),
-            "expected NonCliffordGate even with flag, got: {err2:?}"
         );
     }
 

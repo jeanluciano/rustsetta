@@ -79,7 +79,7 @@ sampler = stim.Circuit(text).compile_sampler()
 | `compile(qasm)` | IR `dict` | Lower to a serializable circuit IR. |
 | `compile_ir(qasm)` | `CircuitIr` wrapper | `.to_dict()` / `.to_stim()` / `.lint_neutral_atom()`. |
 | `to_cirq_json(qasm)` | Cirq native JSON `str` | For `cirq.read_json(json_text=...)`. |
-| `to_stim(qasm, allow_non_clifford_toffoli=False)` | Stim ASCII `str` | Clifford-only; for `stim.Circuit(text)`. |
+| `to_stim(qasm)` | Stim ASCII `str` | Clifford-only; for `stim.Circuit(text)`. |
 | `lint_neutral_atom(qasm, atom_positions, blockade_radius_um, max_idle_ns)` | list of diagnostics | Rydberg-blockade + idle-time checks. |
 | `build_cirq_circuit(qasm)` | `cirq.Circuit` | Lazy-imports `cirq`. |
 | `build_qiskit_circuit(qasm)` | `qiskit.QuantumCircuit` | Lazy-imports `qiskit`. |
@@ -119,25 +119,26 @@ The `%%qasm3` cell magic lints the cell and renders the circuit with the chosen 
 | **Subroutines** | `def f(params) -> T { ... }` with scope-isolated inlining, `return expr;` / `return measure q;`, `extern f(types);` declarations (calls pass through as opaque gates, rejected by emitters per policy D8), `quantumCallExpression` (`h q`, `rz(pi/2) q`) |
 | **Modifiers & phase** | `inv @`, `pow(k) @`, `ctrl @`, `ctrl(n) @`, `negctrl @`, `negctrl(n) @`, `gphase(theta);` |
 | **Non-unitary & timing** | `c = measure q;`, `measure q -> c;`, `reset q;`, `barrier [qubit...];`, `delay[100ns] q;`, `delay[50dt] q;`, `stretch` declarations & linear timing arithmetic (`+`, `-`, scalar `*`/`/`), `duration` arithmetic, `durationof({ ... })` (SI units + symbolic stretches) |
-| **Control flow** | compile-time `for <type> i in [a:b]` / `[a:s:b]` / `{...}`, real-time `if (cond) { ... } else { ... }`, `end;`, `nop`, `box { ... }`, `output <type> <name>;`, `#pragma`/`@annotation` directives, `qreg`/`creg` desugaring, `defcal` stubs |
-| **Classical runtime** | bit-target const assignment `c[i] = 1;`, measured-bit reads in `if` conditions (`ClbitRead`/`ClbitSliceRead`), `IntCmp` relational conditions, `And`/`Or`/`Not` condition trees |
+| **Control flow** | compile-time `for <type> i in [a:b]` / `[a:s:b]` / `{...}`, real-time `if (cond) { ... } else { ... }`, `end;`, `nop`, `box { ... }`, `output <type> <name>;`, `#pragma`/`@annotation` directives, `qreg`/`creg` desugaring |
+| **Classical runtime** | bit-target const assignment `c[i] = 1;`, measured-bit reads in `if` conditions (`ClbitRead`/`ClbitSliceRead`), `IntCmp` relational conditions, `And`/`Or`/`Not` condition trees (Qiskit `IfElseOp` + `expr.lift`; Cirq `BitEq`/`RegEq`/`And`/`Not`) |
 
-`while` and `switch` are *grammar-`ir-supported`*: they parse and lower to IR
-(`Instruction::While` / `Instruction::Switch`), but every emitter rejects them (see
-Deferred below). They are therefore listed under Deferred, not here.
+`while`, `switch`, and OpenPulse calibrations (`defcalgrammar`, `cal`, `defcal`) are
+*grammar-`ir-supported`*: they parse and lower to canonical IR nodes, while gate-level
+emitters reject them (see Deferred below).
 
 ### Deferred (explicit diagnostics)
 
 - Runtime-dependent `while` loops and measurement-bounded `for` loops are *parsed and
   lowered to IR* (`Instruction::While`/`Instruction::Switch`), but the Cirq, Stim, and
   Qiskit emitters reject them with a named error (dynamic classical control flow needs
-  runtime evaluation; lands in a later phase). Measurement-bounded `for` range bounds
-  report a dedicated `E006`.
+  runtime evaluation). Measurement-bounded `for` range bounds report a dedicated `E006`.
 - `break`/`continue` statements (recognized; `E006` outside a loop, and inside a loop
   they report `E006` "not representable in the current IR" — they stay deferred)
-- `nop`/`box`/`end`/`output`/`defcalgrammar`/`cal`/pulsedecal IR nodes (lower to IR, but the Cirq and Stim emitters reject them with `UnsupportedConstruct`; they are grammar-`ir-supported`, not syntax-deferred)
+- `nop`/`box`/`end`/`output`/`defcalgrammar`/`cal`/`pulse_defcal` IR nodes (lower to IR
+  with source-sliced metadata; gate-level emitters reject OpenPulse calibration nodes
+  with actionable errors requiring a pulse-capable backend; grammar-`ir-supported`, not
+  syntax-deferred)
 - Arbitrary runtime classical bit arithmetic
-- Full OpenPulse `cal` / `defcalgrammar` waveform lowering (captured as opaque `DefcalStub`)
 - OpenQASM 2.0 compatibility mode and `IR -> OpenQASM` pretty-printing (planned v0.2)
 - `def` return values used inside larger expressions (`int x = f() + 1;`) — deferred `E006`
 - `def` with `creg`/`qreg` arguments — deferred `E006` (compile-time `readonly`/`mutable array[...]` references are supported)

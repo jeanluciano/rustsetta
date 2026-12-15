@@ -95,12 +95,11 @@ def compile_ir(qasm: str):
         raise QasmError(str(e)) from e
 
 
-def to_stim(qasm: str, allow_non_clifford_toffoli: bool = False) -> str:
+def to_stim(qasm: str) -> str:
     """Lower OpenQASM 3.0 source and emit a Stim ASCII circuit string.
 
     Args:
         qasm: OpenQASM 3.0 source text.
-        allow_non_clifford_toffoli: Reserved for future Toffoli decomposer (currently unused).
 
     Returns:
         Stim ASCII circuit text suitable for `stim.Circuit(text)`.
@@ -110,7 +109,7 @@ def to_stim(qasm: str, allow_non_clifford_toffoli: bool = False) -> str:
             symbolic parameters, or classical branching).
     """
     try:
-        return compile_ir(qasm).to_stim(allow_non_clifford_toffoli)
+        return compile_ir(qasm).to_stim()
     except ValueError as e:
         raise QasmError(str(e)) from e
 

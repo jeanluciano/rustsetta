@@ -37,7 +37,7 @@ use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList};
 use rustsetta_cirq::emit_circuit_json;
-use rustsetta_emit_stim::{to_stim_circuit_with, StimEmitOptions};
+use rustsetta_emit_stim::to_stim_circuit;
 use rustsetta_ir::{
     compile_qasm3_with_limits, lint_neutral_atom, lint_source, lint_source_with_limits,
     CircuitIr, CompileLimits, Diagnostic, Instruction, LintReport, NeutralAtomConfig, ParamExpr,
@@ -329,22 +329,12 @@ impl PyCircuitIr {
     /// emitted; `measure`+`reset` on the same qubit fuse into Stim's `MR`, and
     /// `barrier`/`delay` become `TICK`.
     ///
-    /// # Arguments
-    ///
-    /// * `allow_non_clifford_toffoli` — reserved for a future Toffoli decomposer;
-    ///   currently unused (Toffoli-family gates are always rejected).
-    ///
     /// # Errors
     ///
     /// [`PyValueError`] if the circuit contains non-Clifford gates, symbolic
     /// parameters, or classical branching that Stim cannot represent.
-    #[pyo3(signature = (allow_non_clifford_toffoli = false))]
-    fn to_stim(&self, allow_non_clifford_toffoli: bool) -> PyResult<String> {
-        let opts = StimEmitOptions {
-            allow_non_clifford_toffoli,
-        };
-        to_stim_circuit_with(&self.ir, &opts)
-            .map_err(|e| PyValueError::new_err(e.to_string()))
+    fn to_stim(&self) -> PyResult<String> {
+        to_stim_circuit(&self.ir).map_err(|e| PyValueError::new_err(e.to_string()))
     }
 
     /// Lints the circuit against neutral-atom hardware constraints.

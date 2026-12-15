@@ -49,7 +49,7 @@ class CircuitIr:
         """Returns the circuit IR as a Python dict."""
         ...
 
-    def to_stim(self, allow_non_clifford_toffoli: bool = ...) -> str:
+    def to_stim(self) -> str:
         """Emits the circuit as a Stim ASCII circuit string.
 
         Raises ValueError if the circuit contains non-Clifford gates, symbolic

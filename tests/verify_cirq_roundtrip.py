@@ -97,9 +97,10 @@ def main() -> int:
             print(f"  [FAIL] {body.strip()}: {e}")
             all_ok = False
 
-    print("== Two-qubit gates ==")
+    print("== Two- and three-qubit gates ==")
     cases_2q = {
         "cx q[0], q[1];": (cirq.unitary(cirq.ControlledGate(cirq.XPowGate(exponent=1, global_shift=-0.5))), 2),
+        "cy q[0], q[1];": (cirq.unitary(cirq.ControlledGate(cirq.YPowGate(exponent=1, global_shift=-0.5))), 2),
         "cz q[0], q[1];": (cirq.unitary(cirq.CZPowGate(exponent=1, global_shift=0.0)), 2),
         "ch q[0], q[1];": (cirq.unitary(cirq.ControlledGate(cirq.HPowGate(exponent=1, global_shift=-0.25))), 2),
         "swap q[0], q[1];": (cirq.unitary(cirq.SWAP), 2),
@@ -107,11 +108,25 @@ def main() -> int:
         "cp(0.6) q[0], q[1];": (cirq.unitary(cirq.ControlledGate(cirq.ZPowGate(exponent=0.6 / PI, global_shift=0.0))), 2),
         "crz(0.6) q[0], q[1];": (cirq.unitary(cirq.ControlledGate(cirq.ZPowGate(exponent=0.6 / PI, global_shift=-0.5))), 2),
         "crx(0.6) q[0], q[1];": (cirq.unitary(cirq.ControlledGate(cirq.XPowGate(exponent=0.6 / PI, global_shift=-0.5))), 2),
+        "cry(0.6) q[0], q[1];": (cirq.unitary(cirq.ControlledGate(cirq.YPowGate(exponent=0.6 / PI, global_shift=-0.5))), 2),
         # cu(θ,φ,λ,γ) = p(γ) on control ⊗ I, then ctrl@U(θ,φ,λ) on (control, target).
         "cu(0.5,0.7,0.9,1.1) q[0], q[1];": (
             np.kron(np.diag([1, np.exp(1j * 1.1)]), np.eye(2))
             @ cirq.unitary(cirq.ControlledGate(cirq.MatrixGate(U(0.5, 0.7, 0.9)))),
             2,
+        ),
+        "ccx q[0], q[1], q[2];": (
+            cirq.unitary(
+                cirq.ControlledGate(
+                    cirq.XPowGate(exponent=1, global_shift=-0.5),
+                    control_values=[[1], [1]],
+                )
+            ),
+            3,
+        ),
+        "cswap q[0], q[1], q[2];": (
+            cirq.unitary(cirq.ControlledGate(cirq.SWAP)),
+            3,
         ),
     }
     for body, (expected, nq) in cases_2q.items():
@@ -151,6 +166,28 @@ def main() -> int:
                 )
             ),
             3,
+        ),
+        "negctrl(2) @ x q[0], q[1], q[2];": (
+            cirq.unitary(
+                cirq.ControlledGate(
+                    cirq.XPowGate(exponent=1, global_shift=-0.5),
+                    control_values=[[0], [0]],
+                )
+            ),
+            3,
+        ),
+        "ctrl @ negctrl @ x q[0], q[1], q[2];": (
+            cirq.unitary(
+                cirq.ControlledGate(
+                    cirq.XPowGate(exponent=1, global_shift=-0.5),
+                    control_values=[[1], [0]],
+                )
+            ),
+            3,
+        ),
+        "ctrl @ u(0.3, 0.7, 1.1) q[0], q[1];": (
+            cirq.unitary(cirq.ControlledGate(cirq.MatrixGate(U(0.3, 0.7, 1.1)))),
+            2,
         ),
     }
     for body, (expected, nq) in mod_cases.items():
@@ -266,6 +303,113 @@ rz(theta) q;
         all_ok &= has_gphase
     except Exception as e:
         print(f"  [FAIL] gphase: {e}")
+        all_ok = False
+
+    print("== Symbolic ctrl @ rx(theta) ==")
+    qasm = '''OPENQASM 3.0;
+include "stdgates.inc";
+input float[64] theta;
+qubit[2] q;
+ctrl @ rx(theta) q[0], q[1];
+'''
+    try:
+        circ = read_cirq(emit(qasm))
+        resolved = cirq.resolve_parameters(circ, {"theta": 0.7})
+        got = unitary_of(resolved)
+        expected = cirq.unitary(cirq.ControlledGate(cirq.rx(0.7)))
+        all_ok &= check("ctrl @ rx(theta=0.7)", got, expected)
+    except Exception as e:
+        print(f"  [FAIL] symbolic ctrl @ rx: {e}")
+        all_ok = False
+
+    print("== IfElse branches, And/Not conditions, and nested IfElse ==")
+    sim = cirq.Simulator()
+    try:
+        # Both branches mutually exclusive: when q[0]=0 -> else flips q[1] (y), when q[0]=1 -> then leaves q[1]=0.
+        qasm_else = '''OPENQASM 3.0;
+include "stdgates.inc";
+qubit[2] q;
+bit[2] c;
+c[0] = measure q[0];
+if (c[0] == 1) {
+    id q[1];
+} else {
+    x q[1];
+}
+c[1] = measure q[1];
+'''
+        res_else = sim.run(read_cirq(emit(qasm_else)), repetitions=10)
+        ok_else = bool(np.all(res_else.measurements["c[1]"] == 1))
+        print(f"  [{'PASS' if ok_else else 'FAIL'}] if/else executes else-branch exclusively when c[0]==0")
+        all_ok &= ok_else
+
+        # And + Not condition: c[0]==1 && !c[1]
+        qasm_and_not = '''OPENQASM 3.0;
+include "stdgates.inc";
+qubit[3] q;
+bit[3] c;
+x q[0];
+c[0] = measure q[0];
+c[1] = measure q[1];
+if (c[0] && !c[1]) {
+    x q[2];
+}
+c[2] = measure q[2];
+'''
+        res_an = sim.run(read_cirq(emit(qasm_and_not)), repetitions=10)
+        ok_an = bool(np.all(res_an.measurements["c[2]"] == 1))
+        print(f"  [{'PASS' if ok_an else 'FAIL'}] if (c[0] && !c[1]) flips q[2]")
+        all_ok &= ok_an
+
+        # Nested IfElse: if (c[0]) { if (c[1]) { x q[2]; } }
+        qasm_nested = '''OPENQASM 3.0;
+include "stdgates.inc";
+qubit[3] q;
+bit[3] c;
+x q[0];
+x q[1];
+c[0] = measure q[0];
+c[1] = measure q[1];
+if (c[0]) {
+    if (c[1]) {
+        x q[2];
+    }
+}
+c[2] = measure q[2];
+'''
+        res_nested = sim.run(read_cirq(emit(qasm_nested)), repetitions=10)
+        ok_nested = bool(np.all(res_nested.measurements["c[2]"] == 1))
+        print(f"  [{'PASS' if ok_nested else 'FAIL'}] nested if/else flips q[2]")
+        all_ok &= ok_nested
+    except Exception as e:
+        print(f"  [FAIL] ifelse conditions/nesting: {e}")
+        all_ok = False
+
+    print("== Compile-time def + array + durationof end-to-end ==")
+    qasm_combo = '''OPENQASM 3.0;
+include "stdgates.inc";
+def rot_pair(readonly array[float[64], 2] angs, qubit a) {
+    rx(angs[0]) a;
+    rz(angs[1]) a;
+}
+array[float[64], 2] params = {0.5, 0.8};
+duration d = durationof({ delay[50ns] $0; });
+qubit[1] q;
+rot_pair(params, q[0]);
+delay[d] q[0];
+'''
+    try:
+        circ = read_cirq(emit(qasm_combo))
+        ops = list(circ.all_operations())
+        ok_combo = (
+            len(ops) == 3
+            and isinstance(ops[2].gate, cirq.WaitGate)
+            and ops[2].gate.duration.total_picos() == 50_000
+        )
+        print(f"  [{'PASS' if ok_combo else 'FAIL'}] def + array + durationof -> 3 Cirq ops incl. WaitGate(50ns)")
+        all_ok &= ok_combo
+    except Exception as e:
+        print(f"  [FAIL] def+array+durationof: {e}")
         all_ok = False
 
     print()

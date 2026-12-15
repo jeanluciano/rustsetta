@@ -208,7 +208,7 @@ def _emit_instruction(qc, instr: Dict[str, Any], params: Dict[str, Any], Paramet
 
         raise QasmError(
             f"'{op}' control flow is not representable in the Qiskit builder "
-            "(dynamic classical control flow requires runtime evaluation; lands in a later phase)"
+            "(dynamic classical control flow requires runtime evaluation)"
         )
     else:
         raise ValueError(f"unsupported instruction op: {op}")
@@ -358,13 +358,53 @@ def _apply_controls(base, control_qubits, controls: List[str], Parameter):
     )
 
 
+def _resolve_creg(qc, reg_name: str, cond: Dict[str, Any]):
+    """Looks up a named ClassicalRegister on ``qc``, raising QasmError if missing."""
+    from . import QasmError
+
+    reg = next((r for r in qc.cregs if r.name == reg_name), None)
+    if reg is None:
+        raise QasmError(
+            f"if/else references unknown classical register '{reg_name}' (condition {cond})"
+        )
+    return reg
+
+
+def _condition_to_expr(qc, cond: Dict[str, Any]):
+    """Lowers an IR ClassicalCondition dict into a Qiskit classical ``expr.Expr``."""
+    from qiskit.circuit.classical import expr
+
+    from . import QasmError
+
+    kind = cond["kind"]
+    if kind == "bit_eq":
+        lifted = expr.lift(_resolve_clbit(qc, cond["clbit"]))
+        return lifted if cond["expected"] else expr.logic_not(lifted)
+    if kind == "reg_eq":
+        reg = _resolve_creg(qc, cond["reg_name"], cond)
+        return expr.equal(expr.lift(reg), int(cond["expected"]))
+    if kind == "not":
+        return expr.logic_not(_condition_to_expr(qc, cond["cond"]))
+    if kind == "and":
+        left, right = cond["conds"]
+        return expr.logic_and(_condition_to_expr(qc, left), _condition_to_expr(qc, right))
+    if kind == "or":
+        left, right = cond["conds"]
+        return expr.logic_or(_condition_to_expr(qc, left), _condition_to_expr(qc, right))
+    raise QasmError(
+        f"unsupported if/else condition kind '{kind}' in Qiskit builder "
+        "(only bit_eq, reg_eq, not, and, and or are supported)"
+    )
+
+
 def _emit_if_else(qc, instr: Dict[str, Any], params: Dict[str, Any], Parameter) -> None:
     """Emits an IfElse instruction as a qiskit ``IfElseOp`` with classical controls.
 
     Builds the ``then``/``else`` bodies as sub-circuits (:func:`_build_body`), resolves
-    the IR condition to a qiskit tuple condition (``(clbit, expected)`` or
-    ``(register, expected)``), and appends the conditional op. Construction failures
-    propagate as :class:`~rustsetta.QasmError` rather than silently running both bodies.
+    the IR condition to either a tuple condition (``(clbit, expected)`` /
+    ``(register, expected)``) or a Qiskit classical ``expr.Expr`` (for ``not``/``and``/
+    ``or`` trees), and appends the conditional op. Construction failures propagate as
+    :class:`~rustsetta.QasmError` rather than silently running both bodies.
     """
     from qiskit.circuit import IfElseOp
 
@@ -375,28 +415,23 @@ def _emit_if_else(qc, instr: Dict[str, Any], params: Dict[str, Any], Parameter) 
     then_qc = _build_body(qc, instr["then_body"], params, Parameter)
     else_qc = _build_body(qc, instr["else_body"], params, Parameter) if instr["else_body"] else None
 
-    # Resolve the condition to a tuple condition consumed by IfElseOp.
-    if cond["kind"] == "bit_eq":
+    kind = cond["kind"]
+    if kind == "bit_eq":
         clbit = _resolve_clbit(qc, cond["clbit"])
-        expr = (clbit, 1 if cond["expected"] else 0)
-    elif cond["kind"] == "reg_eq":
-        # Register equality: look up the named ClassicalRegister and compare to expected.
-        reg_name = cond["reg_name"]
-        reg = next((r for r in qc.cregs if r.name == reg_name), None)
-        if reg is None:
-            raise QasmError(
-                f"if/else references unknown classical register '{reg_name}' (condition {cond})"
-            )
-        expr = (reg, cond["expected"])
+        qiskit_cond = (clbit, 1 if cond["expected"] else 0)
+    elif kind == "reg_eq":
+        reg = _resolve_creg(qc, cond["reg_name"], cond)
+        qiskit_cond = (reg, cond["expected"])
+    elif kind in ("not", "and", "or"):
+        qiskit_cond = _condition_to_expr(qc, cond)
     else:
         raise QasmError(
-            f"unsupported if/else condition kind '{cond['kind']}' "
-            "(only bit_eq and reg_eq are supported by the Qiskit builder; "
-            "not/and/or/int_cmp land in Phase 8)"
+            f"unsupported if/else condition kind '{kind}' in Qiskit builder "
+            "(only bit_eq, reg_eq, not, and, and or are supported)"
         )
 
     try:
-        op = IfElseOp(expr, then_qc, else_qc)
+        op = IfElseOp(qiskit_cond, then_qc, else_qc)
         qc.append(op, qc.qubits, qc.clbits)
     except Exception as e:
         raise QasmError(
@@ -405,10 +440,16 @@ def _emit_if_else(qc, instr: Dict[str, Any], params: Dict[str, Any], Parameter) 
 
 
 def _build_body(qc, body: List[Dict[str, Any]], params: Dict[str, Any], Parameter):
-    """Builds a sub-QuantumCircuit for an IfElse branch."""
+    """Builds a sub-QuantumCircuit for an IfElse branch preserving register names."""
     from qiskit import QuantumCircuit
 
-    sub = QuantumCircuit(len(qc.qubits), len(qc.clbits))
+    if qc.qregs or qc.cregs:
+        sub = QuantumCircuit(*qc.qregs, *qc.cregs)
+        # Preserve any unnamed wires if present alongside named registers.
+        if len(sub.qubits) != len(qc.qubits) or len(sub.clbits) != len(qc.clbits):
+            sub = QuantumCircuit(len(qc.qubits), len(qc.clbits))
+    else:
+        sub = QuantumCircuit(len(qc.qubits), len(qc.clbits))
     for instr in body:
         _emit_instruction(sub, instr, params, Parameter)
     return sub

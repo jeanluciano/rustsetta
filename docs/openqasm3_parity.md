@@ -38,13 +38,14 @@ human-readable companion to two machine-checkable artifacts:
 | **Subroutines** | `def f(params) -> T { ... }` with scope-isolated inlining, `return expr;` / `return measure q;`, `extern f(types);` declarations (calls pass through as opaque gates, rejected by emitters per policy D8), `quantumCallExpression` (`h q`, `rz(pi/2) q`) |
 | **Modifiers & phase** | `inv @`, `pow(k) @`, `ctrl @`, `ctrl(n) @`, `negctrl @`, `negctrl(n) @`, `gphase(theta);` |
 | **Non-unitary & timing** | `c = measure q;`, `measure q -> c;`, `reset q;`, `barrier [qubit...];`, `delay[100ns] q;`, `delay[50dt] q;`, `stretch` declarations & linear timing arithmetic (`+`, `-`, scalar `*`/`/`), `duration` arithmetic, `durationof({ ... })` (SI units + symbolic stretches) |
-| **Control flow** | compile-time `for <type> i in [a:b]` / `[a:s:b]` / `{...}`, real-time `if (cond) { ... } else { ... }`, `end;`, `nop`, `box { ... }`, `output <type> <name>;`, `#pragma`/`@annotation` directives, `qreg`/`creg` desugaring, `defcal` stubs |
-| **Classical runtime** | bit-target const assignment `c[i] = 1;`, measured-bit reads in `if` conditions (`ClbitRead`/`ClbitSliceRead`), `IntCmp` relational conditions, `And`/`Or`/`Not` condition trees |
+| **Control flow** | compile-time `for <type> i in [a:b]` / `[a:s:b]` / `{...}`, real-time `if (cond) { ... } else { ... }`, `end;`, `nop`, `box { ... }`, `output <type> <name>;`, `#pragma`/`@annotation` directives, `qreg`/`creg` desugaring |
+| **Classical runtime** | bit-target const assignment `c[i] = 1;`, measured-bit reads in `if` conditions (`ClbitRead`/`ClbitSliceRead`), `IntCmp` relational conditions, `And`/`Or`/`Not` condition trees (Qiskit emits full `BitEq`/`RegEq`/`Not`/`And`/`Or` via `IfElseOp` + `qiskit.circuit.classical.expr`; Cirq emits `BitEq`/`RegEq`/`And`/`Not`) |
 
-`while` and `switch` are *grammar-`ir-supported`*: they parse and lower to IR
-(`Instruction::While` / `Instruction::Switch`), but every emitter rejects them (see
-[Deferred](#deferred-explicit-diagnostics)). They are therefore listed under Deferred,
-not here.
+`while`, `switch`, and OpenPulse calibrations (`defcalgrammar`, `cal`, `defcal`) are
+*grammar-`ir-supported`*: they parse and lower to canonical IR nodes
+(`Instruction::While`, `Instruction::Switch`, `Instruction::DefcalGrammar`,
+`Instruction::CalBlock`, `Instruction::PulseDefcal`), while gate-level emitters reject
+them with explicit diagnostics (see [Deferred](#deferred-explicit-diagnostics)).
 
 ## Deferred (explicit diagnostics)
 
@@ -55,15 +56,15 @@ mis-compiled:
 - Runtime-dependent `while` loops and measurement-bounded `for` loops are *parsed and
   lowered to IR* (`Instruction::While`/`Instruction::Switch`), but the Cirq, Stim, and
   Qiskit emitters reject them with a named error (dynamic classical control flow needs
-  runtime evaluation; lands in a later phase). Measurement-bounded `for` range bounds
-  report a dedicated `E006`.
+  runtime evaluation). Measurement-bounded `for` range bounds report a dedicated `E006`.
 - `break`/`continue` statements (recognized; `E006` outside a loop, and inside a loop
   they report `E006` "not representable in the current IR" — they stay deferred)
-- `nop`/`box`/`end`/`output`/`defcalgrammar`/`cal`/pulsedecal IR nodes (lower to IR,
-  but the Cirq and Stim emitters reject them with `UnsupportedConstruct`; they are
-  grammar-`ir-supported`, not syntax-deferred)
+- `nop`/`box`/`end`/`output`/`defcalgrammar`/`cal`/`pulse_defcal` IR nodes (lower to IR
+  with source-sliced metadata so `validate`, `lint`, and `neutral_atom` can inspect
+  qubit footprints, while Cirq, Stim, and Qiskit reject OpenPulse calibration nodes with
+  explicit actionable errors requiring a pulse-capable backend; grammar-`ir-supported`,
+  not syntax-deferred)
 - Arbitrary runtime classical bit arithmetic
-- Full OpenPulse `cal` / `defcalgrammar` waveform lowering (captured as opaque `DefcalStub`)
 - OpenQASM 2.0 compatibility mode and `IR -> OpenQASM` pretty-printing (planned v0.2)
 - `def` return values used inside larger expressions (`int x = f() + 1;`) — deferred `E006`
 - `def` with `creg`/`qreg` arguments — deferred `E006` (compile-time `readonly`/`mutable array[...]` references are supported)
@@ -73,10 +74,8 @@ mis-compiled:
 
 ## Not implemented
 
-No handler exists; the parser reports a syntax error (`E001`). These are the
-grammar rules with no rustsetta counterpart (see `docs/grammar_coverage.md`):
-
-`cal` blocks, `defcalgrammar`.
+None — all 68 parser rules in `docs/grammar/qasm3Parser.g4` now map to `supported`,
+`ir-supported`, or `deferred-with-diagnostic` (see `docs/grammar_coverage.md`).
 
 ## Known divergences from the spec
 
@@ -133,9 +132,9 @@ moment. Verified unitarily exact against `p(γ)⊗I · ctrl@U(θ,φ,λ)` in
 
 | Status | Count | Examples |
 |---|---|---|
-| `compiles` | 12 | `alignment`, `gateteleport`, `inverseqft1`, `inverseqft2`, `qec`, `qft`, `qpt`, `rb`, `rus`, `teleport`, `varteleport`, `vqe` |
-| `deferred` | 4 | `adder`, `arrays`, `defcal`, `t1` (use mutable arrays / `defcalgrammar` / runtime classical ops) |
-| `error` | 5 | `cphase` (redefines `cphase` with a different signature), `dd` (calls undeclared 0-param `u $3;` after lowering all `stretch`/`durationof`/`delay` statements), `ipe`, `msd` (upstream defect), `scqec` |
+| `compiles` | 13 | `alignment`, `defcal`, `gateteleport`, `inverseqft1`, `inverseqft2`, `qec`, `qft`, `qpt`, `rb`, `rus`, `teleport`, `varteleport`, `vqe` |
+| `deferred` | 2 | `adder`, `arrays` (mutable arrays / runtime classical register casts) |
+| `error` | 6 | `cphase` (upstream defect: omits `qubit[2] q;`), `dd` (calls undeclared 0-param `u $3;` after lowering all `stretch`/`durationof`/`delay` statements), `ipe`, `msd` (upstream defect: out-of-bounds `scratch[3]`), `scqec`, `t1` (parses `defcalgrammar`/`defcal` cleanly; stops on runtime classical `counts0 += int[1](c0)`) |
 
 **Upstream example defect — `cphase.qasm`.** The vendored `cphase.qasm` example fails
 with `[E004] unbound qubit register or alias 'q'` because it omits `qubit[2] q;` before
