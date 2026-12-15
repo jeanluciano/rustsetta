@@ -117,7 +117,7 @@ fn lint_block(
             Instruction::Reset { qubit, .. } => {
                 touched_qubits.insert(*qubit);
             }
-            Instruction::Delay { qubits, .. } | Instruction::DefcalStub { qubits, .. } => {
+            Instruction::Delay { qubits, .. } | Instruction::PulseDefcal { qubits, .. } => {
                 touched_qubits.extend(qubits.iter().copied());
             }
             Instruction::Barrier { .. } => {}
@@ -136,8 +136,7 @@ fn lint_block(
             | Instruction::End { .. }
             | Instruction::Output { .. }
             | Instruction::DefcalGrammar { .. }
-            | Instruction::CalBlock { .. }
-            | Instruction::PulseDefcal { .. } => {}
+            | Instruction::CalBlock { .. } => {}
             Instruction::IfElse {
                 then_body,
                 else_body,

@@ -13,7 +13,7 @@ Status legend: `supported` = parses and lowers to an IR node the emitters consum
 | `scope` | supported | `rustsetta-syntax/src/parser.rs:parse_braced_block` |
 | `pragma` | ir-supported | `rustsetta-syntax/src/parser.rs:parse_stmt (Pragma skip)` |
 | `statementOrScope` | supported | `rustsetta-syntax/src/parser.rs:parse_block_or_single_stmt` |
-| `calibrationGrammarStatement` | not-implemented | `no defcalgrammar handler (E001)` |
+| `calibrationGrammarStatement` | ir-supported | `rustsetta-syntax/src/parser.rs:parse_defcal_grammar` |
 | `includeStatement` | supported | `rustsetta-syntax/src/parser.rs:parse_include` |
 | `breakStatement` | deferred-with-diagnostic | `rustsetta-syntax/src/parser.rs:parse_stmt (Break -> Stmt::Break)` |
 | `continueStatement` | deferred-with-diagnostic | `rustsetta-syntax/src/parser.rs:parse_stmt (Continue -> Stmt::Continue)` |
@@ -42,8 +42,8 @@ Status legend: `supported` = parses and lowers to an IR node the emitters consum
 | `gateStatement` | supported | `rustsetta-syntax/src/parser.rs:parse_gate_decl` |
 | `assignmentStatement` | supported | `rustsetta-syntax/src/parser.rs:parse_assign_stmt (const subset)` |
 | `expressionStatement` | supported | `rustsetta-syntax/src/parser.rs:parse_expr` |
-| `calStatement` | not-implemented | `no cal handler (E001)` |
-| `defcalStatement` | supported | `rustsetta-syntax/src/parser.rs:parse_defcal_stub (opaque stub)` |
+| `calStatement` | ir-supported | `rustsetta-syntax/src/parser.rs:parse_calibration_block` |
+| `defcalStatement` | ir-supported | `rustsetta-syntax/src/parser.rs:parse_pulse_calibration_defcal` |
 | `expression` | supported | `rustsetta-syntax/src/parser.rs:parse_expr` |
 | `aliasExpression` | supported | `rustsetta-syntax/src/parser.rs:parse_alias_decl` |
 | `declarationExpression` | supported | `rustsetta-syntax/src/parser.rs:parse_classical_decl` |
@@ -61,15 +61,15 @@ Status legend: `supported` = parses and lowers to an IR node the emitters consum
 | `arrayType` | supported | `rustsetta-syntax/src/parser.rs:parse_array_type` |
 | `arrayReferenceType` | supported | `rustsetta-syntax/src/parser.rs:parse_array_type` |
 | `designator` | supported | `rustsetta-syntax/src/parser.rs:parse_type_spec` |
-| `defcalTarget` | supported | `rustsetta-syntax/src/parser.rs:parse_defcal_stub` |
-| `defcalArgumentDefinition` | supported | `rustsetta-syntax/src/parser.rs:parse_defcal_stub` |
-| `defcalOperand` | supported | `rustsetta-syntax/src/parser.rs:parse_defcal_stub` |
+| `defcalTarget` | ir-supported | `rustsetta-syntax/src/parser.rs:parse_defcal_target` |
+| `defcalArgumentDefinition` | ir-supported | `rustsetta-syntax/src/parser.rs:parse_defcal_parameters` |
+| `defcalOperand` | ir-supported | `rustsetta-syntax/src/parser.rs:parse_pulse_calibration_defcal` |
 | `gateOperand` | supported | `rustsetta-syntax/src/parser.rs:parse_gate_operand` |
 | `externArgument` | supported | `rustsetta-syntax/src/parser.rs:parse_extern_arg` |
 | `argumentDefinition` | supported | `rustsetta-syntax/src/parser.rs:parse_def_param` |
 | `argumentDefinitionList` | supported | `rustsetta-syntax/src/parser.rs:parse_def_stmt` |
-| `defcalArgumentDefinitionList` | supported | `rustsetta-syntax/src/parser.rs:parse_defcal_stub` |
-| `defcalOperandList` | supported | `rustsetta-syntax/src/parser.rs:parse_defcal_stub` |
+| `defcalArgumentDefinitionList` | ir-supported | `rustsetta-syntax/src/parser.rs:parse_defcal_parameters` |
+| `defcalOperandList` | ir-supported | `rustsetta-syntax/src/parser.rs:parse_pulse_calibration_defcal` |
 | `expressionList` | supported | `rustsetta-syntax/src/parser.rs:parse_modified_call_or_gphase` |
 | `identifierList` | supported | `rustsetta-syntax/src/parser.rs:parse_gate_decl` |
 | `gateOperandList` | supported | `rustsetta-syntax/src/parser.rs:parse_modified_call_or_gphase` |
@@ -77,9 +77,9 @@ Status legend: `supported` = parses and lowers to an IR node the emitters consum
 
 ## Summary
 
-- **54/68** rules supported
+- **48/68** rules supported
 - **0/68** rules partially supported
-- **10/68** rules ir-supported
+- **18/68** rules ir-supported
 - **2/68** rules deferred with an explicit diagnostic
-- **2/68** rules not implemented
+- **0/68** rules not implemented
 

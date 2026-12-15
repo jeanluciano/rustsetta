@@ -746,4 +746,71 @@ if (c[0] == 1) {
             .count();
         assert_eq!(delay_count, 2);
     }
+
+    #[test]
+    fn compiles_official_defcal_example() {
+        let src = include_str!("../../../tests/spec/examples/defcal.qasm");
+        let ir = compile_qasm3(src).expect("defcal.qasm should compile cleanly");
+        assert_eq!(ir.num_qubits, 2);
+        assert!(matches!(
+            &ir.instructions[0],
+            Instruction::DefcalGrammar { grammar, .. } if grammar == "openpulse"
+        ));
+        let defcals: Vec<_> = ir
+            .instructions
+            .iter()
+            .filter(|i| matches!(i, Instruction::PulseDefcal { .. }))
+            .collect();
+        assert_eq!(defcals.len(), 6);
+
+        // `defcal rz(angle[20] theta) q` uses a generic qubit operand (no concrete QubitId)
+        assert!(matches!(
+            defcals[2],
+            Instruction::PulseDefcal { name, qubits, params, return_ty: None, body, .. }
+                if name == "rz"
+                    && qubits.is_empty()
+                    && params == &vec!["angle[20] theta".to_string()]
+                    && body == &vec!["shift_phase drive(q), -theta;".to_string()]
+        ));
+
+        // `defcal measure $0 -> bit` captures return_ty and body lines
+        assert!(matches!(
+            defcals[3],
+            Instruction::PulseDefcal { name, qubits, return_ty: Some(rt), body, .. }
+                if name == "measure" && qubits == &vec![0] && rt == "bit" && body.len() == 6
+        ));
+
+        // `defcal zx90_ix $0, $1` strips inline comments from body
+        assert!(matches!(
+            defcals[4],
+            Instruction::PulseDefcal { name, qubits, body, .. }
+                if name == "zx90_ix"
+                    && qubits == &vec![0, 1]
+                    && body.len() == 1
+                    && !body[0].contains("uses a non-default")
+        ));
+    }
+
+    #[test]
+    fn pulse_defcal_touches_qubits_for_linter_and_registers_gate() {
+        let src = r#"
+            OPENQASM 3.0;
+            defcalgrammar "openpulse";
+            cal { frame d0 = newframe($0); }
+            qubit[1] q;
+            defcal custom_pulse q[0] { play d0, gaussian(...); }
+            custom_pulse q[0];
+        "#;
+        let report = lint_source(src, None);
+        assert!(
+            !report.has_errors(),
+            "unexpected lint errors: {:?}",
+            report.diagnostics
+        );
+        assert!(
+            !report.diagnostics.iter().any(|d| d.code == "W002"),
+            "calibrated qubit should not trigger W002: {:?}",
+            report.diagnostics
+        );
+    }
 }

@@ -418,11 +418,6 @@ pub enum Instruction {
         default: Option<Vec<Instruction>>,
         span: SourceSpan,
     },
-    DefcalStub {
-        name: String,
-        qubits: Vec<QubitId>,
-        span: SourceSpan,
-    },
     Nop {
         span: SourceSpan,
     },
@@ -449,7 +444,9 @@ pub enum Instruction {
     PulseDefcal {
         name: String,
         qubits: Vec<QubitId>,
-        block: String,
+        params: Vec<String>,
+        return_ty: Option<String>,
+        body: Vec<String>,
         span: SourceSpan,
     },
 }

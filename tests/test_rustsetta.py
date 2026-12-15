@@ -645,3 +645,56 @@ def test_alignment_example_compiles_cleanly():
     assert len(delays) == 2
 
 
+# ---------------------------------------------------------------------------
+# OpenPulse calibrations: defcalgrammar, cal, and pulse_defcal
+# ---------------------------------------------------------------------------
+
+
+def test_defcal_example_compiles_with_full_metadata():
+    from pathlib import Path
+
+    src = (Path(__file__).parent / "spec/examples/defcal.qasm").read_text()
+    ir = rustsetta.compile(src)
+    assert ir["num_qubits"] == 2
+    assert ir["instructions"][0] == {"op": "defcalgrammar", "grammar": "openpulse"}
+    defcals = [i for i in ir["instructions"] if i["op"] == "pulse_defcal"]
+    assert len(defcals) == 6
+    rz_defcal = next(d for d in defcals if d["name"] == "rz")
+    assert rz_defcal["params"] == ["angle[20] theta"]
+    assert rz_defcal["qubits"] == []
+    assert rz_defcal["return_ty"] is None
+    meas_defcal = next(d for d in defcals if d["name"] == "measure")
+    assert meas_defcal["qubits"] == [0]
+    assert meas_defcal["return_ty"] == "bit"
+    assert len(meas_defcal["body"]) == 6
+
+
+def test_t1_example_parses_calibrations_without_syntax_error():
+    from pathlib import Path
+
+    src = (Path(__file__).parent / "spec/examples/t1.qasm").read_text()
+    with pytest.raises(rustsetta.QasmError) as exc_info:
+        rustsetta.compile(src)
+    msg = str(exc_info.value)
+    assert "E001" not in msg, f"unexpected syntax error in t1.qasm: {msg}"
+    assert "c0" in msg
+
+
+@pytest.mark.parametrize(
+    "qasm",
+    [
+        'OPENQASM 3.0;\ndefcalgrammar "openpulse";\n',
+        "OPENQASM 3.0;\ncal { frame f = newframe($0); }\n",
+        "OPENQASM 3.0;\ndefcal x $0 { play drive($0), gaussian(...); }\n",
+    ],
+)
+def test_emitters_reject_openpulse_calibrations(qasm):
+    with pytest.raises(rustsetta.QasmError, match="pulse-capable backend"):
+        rustsetta.to_cirq_json(qasm)
+    with pytest.raises(rustsetta.QasmError, match="pulse-capable backend"):
+        rustsetta.to_stim(qasm)
+    with pytest.raises(rustsetta.QasmError, match="pulse-capable backend"):
+        rustsetta.build_qiskit_circuit(qasm)
+
+
+

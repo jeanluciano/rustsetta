@@ -23,7 +23,7 @@
 //! # Scope
 //!
 //! Only **top-level** instructions are scanned. Nested `IfElse` bodies are deferred
-//! (v0.1 scope); `Barrier`/`IfElse`/`DefcalStub` contribute no idle time. `delay`
+//! (v0.1 scope); `Barrier`/`IfElse`/`PulseDefcal` contribute no idle time. `delay`
 //! durations in `dt` units are intentionally **not** linted (hardware-dependent, no
 //! universal nanosecond value), and symbolic durations produce an "unbounded" NA002.
 //!
@@ -173,7 +173,7 @@ pub fn lint_neutral_atom(
             Instruction::Measure { qubit, .. } | Instruction::Reset { qubit, .. } => {
                 idle_ns.insert(*qubit, 0.0);
             }
-            // Barrier, IfElse, DefcalStub: no idle contribution.
+            // Barrier, IfElse, PulseDefcal, CalBlock, DefcalGrammar: no idle contribution.
             // Barrier resets nothing (not an echo); IfElse bodies deferred.
             _ => {}
         }

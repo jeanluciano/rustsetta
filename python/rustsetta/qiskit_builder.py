@@ -160,8 +160,9 @@ def _emit_instruction(qc, instr: Dict[str, Any], params: Dict[str, Any], Paramet
     Dispatches on ``instr["op"]``: ``gate`` → :func:`_emit_gate`; ``measure``/``reset``
     → ``qc.measure``/``qc.reset`` (a measurement with no classical target is routed to a
     throwaway ``_discard`` register); ``barrier`` → ``qc.barrier``; ``delay`` →
-    ``qc.delay``; ``if_else`` → :func:`_emit_if_else`; ``defcal_stub`` → no-op (calibration
-    metadata with no unitary effect). Raises ``ValueError`` for unknown ops.
+    `qc.delay`; `if_else` → :func:`_emit_if_else`. Raises ``QasmError`` for
+    unsupported IR constructs (``while``, ``switch``, OpenPulse calibrations) and
+    ``ValueError`` for unknown ops.
     """
     op = instr["op"]
 
@@ -195,8 +196,13 @@ def _emit_instruction(qc, instr: Dict[str, Any], params: Dict[str, Any], Paramet
         qc.delay(int(dt_value), *qubits, unit=instr["unit"] if instr["unit"] != "dt" else "dt")
     elif op == "if_else":
         _emit_if_else(qc, instr, params, Parameter)
-    elif op == "defcal_stub":
-        pass  # calibration metadata; no unitary effect
+    elif op in ("defcalgrammar", "calblock", "pulse_defcal"):
+        from . import QasmError
+
+        raise QasmError(
+            f"'{op}' is not supported by the Qiskit builder: "
+            "OpenPulse/calibration constructs require a pulse-capable backend"
+        )
     elif op in ("while", "switch"):
         from . import QasmError
 

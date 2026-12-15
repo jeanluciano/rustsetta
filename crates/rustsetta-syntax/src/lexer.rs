@@ -13,6 +13,7 @@ struct Lexer<'a> {
     pos: usize,
     tokens: Vec<Token>,
     errors: Vec<SyntaxError>,
+    pending_cal_block: bool,
 }
 
 impl<'a> Lexer<'a> {
@@ -23,6 +24,7 @@ impl<'a> Lexer<'a> {
             pos: 0,
             tokens: Vec::new(),
             errors: Vec::new(),
+            pending_cal_block: false,
         }
     }
 
@@ -56,42 +58,18 @@ impl<'a> Lexer<'a> {
             }
 
             if ch == '/' && self.peek_second_char() == Some('/') {
-                self.pos += 2;
-                while let Some(c) = self.peek_char() {
-                    self.bump();
-                    if c == '\n' {
-                        break;
-                    }
-                }
+                self.skip_line_comment();
                 continue;
             }
             if ch == '/' && self.peek_second_char() == Some('*') {
-                self.pos += 2;
-                let mut closed = false;
-                while let Some(c) = self.peek_char() {
-                    if c == '*' && self.peek_second_char() == Some('/') {
-                        self.pos += 2;
-                        closed = true;
-                        break;
-                    }
-                    self.bump();
-                }
-                if !closed {
-                    self.errors.push(SyntaxError {
-                        message: "unterminated block comment".to_string(),
-                        span: self.span(start, self.pos),
-                        hint: Some("Close the comment with '*/'.".to_string()),
-                    });
-                }
+                self.skip_block_comment(start);
                 continue;
             }
-
 
             if ch == '"' || ch == '\'' {
                 self.lex_string(ch);
                 continue;
             }
-
 
             if ch == '$' {
                 self.bump();
@@ -127,6 +105,18 @@ impl<'a> Lexer<'a> {
                 || (ch == '.' && self.peek_second_char().is_some_and(|c| c.is_ascii_digit()))
             {
                 self.lex_number();
+                continue;
+            }
+
+            if ch == ';' && self.pending_cal_block {
+                self.pending_cal_block = false;
+            }
+
+            if ch == '{' && self.pending_cal_block {
+                self.pending_cal_block = false;
+                self.bump();
+                self.push_tok(TokenKind::LBrace, start, self.pos);
+                self.lex_cal_block(start);
                 continue;
             }
 
@@ -224,6 +214,9 @@ impl<'a> Lexer<'a> {
                 let text = &self.source[start..self.pos];
                 let kind = TokenKind::from_keyword(text)
                     .unwrap_or_else(|| TokenKind::Ident(text.to_string()));
+                if kind == TokenKind::Cal || kind == TokenKind::Defcal {
+                    self.pending_cal_block = true;
+                }
                 self.push_tok(kind, start, self.pos);
                 continue;
             }
@@ -390,31 +383,30 @@ impl<'a> Lexer<'a> {
     /// spec compliance claim.
     fn lex_string(&mut self, quote: char) {
         let start = self.pos;
-        self.bump(); // opening quote
-        let mut buf = String::new();
+        self.bump();
+        let mut buffer = String::new();
         let mut closed = false;
-        while let Some(c) = self.bump() {
-            if c == quote {
+
+        while let Some(character) = self.bump() {
+            if character == quote {
                 closed = true;
                 break;
             }
-            if c == '\\' {
-                if let Some(esc) = self.bump() {
-                    match esc {
-                        'n' => buf.push('\n'),
-                        't' => buf.push('\t'),
-                        'r' => buf.push('\r'),
-                        '\\' => buf.push('\\'),
-                        '"' => buf.push('"'),
-                        '\'' => buf.push('\''),
-                        other => {
-                            buf.push('\\');
-                            buf.push(other);
-                        }
+            match character {
+                '\\' => match self.bump() {
+                    Some('n') => buffer.push('\n'),
+                    Some('t') => buffer.push('\t'),
+                    Some('r') => buffer.push('\r'),
+                    Some('\\') => buffer.push('\\'),
+                    Some('"') => buffer.push('"'),
+                    Some('\'') => buffer.push('\''),
+                    Some(other) => {
+                        buffer.push('\\');
+                        buffer.push(other);
                     }
-                }
-            } else {
-                buf.push(c);
+                    None => break,
+                },
+                other => buffer.push(other),
             }
         }
         if !closed {
@@ -424,7 +416,7 @@ impl<'a> Lexer<'a> {
                 hint: None,
             });
         }
-        self.push_tok(TokenKind::StringLit(buf), start, self.pos);
+        self.push_tok(TokenKind::StringLit(buffer), start, self.pos);
     }
 
     fn lex_number(&mut self) {
@@ -569,8 +561,91 @@ impl<'a> Lexer<'a> {
             }
         }
     }
-}
+    fn lex_cal_block(&mut self, lbrace_start: usize) {
+        let body_start = self.pos;
+        let mut depth = 1usize;
+        let mut buffer = String::new();
+        while let Some(character) = self.peek_char() {
+            let second_character = self.peek_second_char();
+            match (character, second_character) {
+                ('/', Some('/')) => self.skip_line_comment(),
+                ('/', Some('*')) => {
+                    self.skip_block_comment(self.pos);
+                    buffer.push(' ')
+                }
+                ('"' | '\'', _) => self.copy_raw_string(&mut buffer),
+                ('{', _) => {
+                    self.bump();
+                    depth += 1;
+                    buffer.push('{');
+                }
+                ('}', _) => {
+                    let rbrace_start = self.pos;
+                    self.bump();
+                    depth -= 1;
+                    if depth == 0 {
+                        self.push_tok(TokenKind::CalBody(buffer), body_start, rbrace_start);
+                        self.push_tok(TokenKind::RBrace, rbrace_start, self.pos);
+                        return;
+                    }
+                    buffer.push('}');
+                }
+                _ => {
+                    self.bump();
+                    buffer.push(character);
+                }
+            }
+        }
+        self.errors.push(SyntaxError {
+            message: "unterminated calibration block".to_string(),
+            span: self.span(lbrace_start, self.pos),
+            hint: Some("Close the calibration block with '}'.".to_string()),
+        });
+    }
 
+    fn skip_line_comment(&mut self) {
+        self.pos += 2;
+        while let Some(c) = self.peek_char() {
+            if c == '\n' {
+                break;
+            }
+            self.bump();
+        }
+    }
+    fn skip_block_comment(&mut self, block_start: usize) {
+        self.pos += 2;
+        let mut closed = false;
+        while let Some(c) = self.peek_char() {
+            if c == '*' && self.peek_second_char() == Some('/') {
+                self.pos += 2;
+                closed = true;
+                break;
+            }
+            self.bump();
+        }
+        if !closed {
+            self.errors.push(SyntaxError {
+                message: "unterminated block comment".to_string(),
+                span: self.span(block_start, self.pos),
+                hint: Some("Close the comment with '*/'.".to_string()),
+            });
+        }
+    }
+    fn copy_raw_string(&mut self, buffer: &mut String) {
+        let Some(quote) = self.bump() else { return };
+        buffer.push(quote);
+        while let Some(character) = self.bump() {
+            buffer.push(character);
+            if character == '\\' {
+                if let Some(escaped) = self.bump() {
+                    buffer.push(escaped);
+                }
+            } else if character == quote {
+                break;
+            }
+        }
+    }
+}
 fn is_ident_start(c: char) -> bool {
     c.is_alphabetic() || c == '_' || matches!(c, 'ℇ' | 'π' | 'τ' | 'µ' | 'μ')
 }

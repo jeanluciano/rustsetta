@@ -71,8 +71,6 @@ pub enum AssignRhs {
     Compound(CompoundOp, Box<Expr>),
 }
 
-/// `CompoundAssignmentOperator` (grammar `qasm3Lexer.g4:125`): the op of an
-/// augmented assignment `x op= rhs;`.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub enum CompoundOp {
     Plus,
@@ -129,9 +127,20 @@ pub enum Stmt {
         body: Vec<Stmt>,
         span: SourceSpan,
     },
-    DefcalStub {
+    DefcalGrammar {
+        grammar: String,
+        span: SourceSpan,
+    },
+    CalBlock {
+        text: String,
+        span: SourceSpan,
+    },
+    PulseDefcal {
         name: Ident,
+        params: Vec<String>,
         qubits: Vec<GateOperand>,
+        return_type: Option<String>,
+        body: Vec<String>,
         span: SourceSpan,
     },
     GateCall {
@@ -249,7 +258,9 @@ impl Stmt {
             | Self::InputDecl { span, .. }
             | Self::AliasDecl { span, .. }
             | Self::GateDecl { span, .. }
-            | Self::DefcalStub { span, .. }
+            | Self::DefcalGrammar { span, .. }
+            | Self::CalBlock { span, .. }
+            | Self::PulseDefcal { span, .. }
             | Self::GateCall { span, .. }
             | Self::Gphase { span, .. }
             | Self::Measure { span, .. }

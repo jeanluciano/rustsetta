@@ -504,20 +504,60 @@ impl<'a> Lowerer<'a> {
                 Ok(())
             }
 
-            Stmt::DefcalStub { name, qubits, span } => {
+            Stmt::DefcalGrammar { grammar, span } => self.push_instr(
+                out,
+                Instruction::DefcalGrammar {
+                    grammar: grammar.clone(),
+                    span: *span,
+                },
+                *span,
+            ),
+
+            Stmt::CalBlock { text, span } => self.push_instr(
+                out,
+                Instruction::CalBlock {
+                    text: text.clone(),
+                    span: *span,
+                },
+                *span,
+            ),
+
+            Stmt::PulseDefcal {
+                name,
+                params,
+                qubits,
+                return_type,
+                body,
+                span,
+            } => {
                 let mut resolved_qubits = Vec::new();
                 for op in qubits {
-                    resolved_qubits.extend(self.resolve_gate_operand(op)?);
+                    match op {
+                        GateOperand::Indexed {
+                            name: qname,
+                            indices,
+                            ..
+                        } if indices.is_empty() && !self.qubit_env.contains_key(&qname.name) => {
+                            // Generic wildcard qubit parameter (e.g. `defcal x q { ... }`).
+                        }
+                        _ => {
+                            resolved_qubits.extend(self.resolve_gate_operand(op)?);
+                        }
+                    }
                 }
-                // Register calibrated gate name as a valid opaque hardware gate
-                self.declared_atomic_gates
-                    .entry(name.name.clone())
-                    .or_insert(None);
+                if !matches!(name.name.as_str(), "measure" | "reset" | "delay") {
+                    self.declared_atomic_gates
+                        .entry(name.name.clone())
+                        .or_insert(None);
+                }
                 self.push_instr(
                     out,
-                    Instruction::DefcalStub {
+                    Instruction::PulseDefcal {
                         name: name.name.clone(),
                         qubits: resolved_qubits,
+                        params: params.clone(),
+                        return_ty: return_type.clone(),
+                        body: body.clone(),
                         span: *span,
                     },
                     *span,
@@ -4825,7 +4865,6 @@ fn stamp_call_span_if_included(instr: &mut Instruction, call_span: SourceSpan) {
         | Instruction::Reset { span, .. }
         | Instruction::Barrier { span, .. }
         | Instruction::Delay { span, .. }
-        | Instruction::DefcalStub { span, .. }
         | Instruction::Nop { span, .. }
         | Instruction::End { span, .. }
         | Instruction::Output { span, .. }

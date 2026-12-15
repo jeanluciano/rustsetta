@@ -80,12 +80,14 @@ pub enum TokenKind {
     NegCtrl,
     True,
     False,
+    Cal,
+    DefcalGrammar,
 
-    // Compiler directives
     Pragma(String),
     /// `@annotation` keyword with its rest-of-line payload (grammar's
     /// `AnnotationKeyword` + `EAT_TO_LINE_END` mode).
     Annotation(String),
+    CalBody(String),
 
     // Identifiers & literals
     Ident(String),
@@ -201,6 +203,8 @@ impl TokenKind {
             "negctrl" => Some(Self::NegCtrl),
             "true" => Some(Self::True),
             "false" => Some(Self::False),
+            "cal" => Some(Self::Cal),
+            "defcalgrammar" => Some(Self::DefcalGrammar),
             _ => None,
         }
     }
@@ -312,6 +316,9 @@ impl TokenKind {
             Self::CaretEq => "'^='",
             Self::ShlEq => "'<<='",
             Self::ShrEq => "'>>='",
+            Self::Cal => "'cal'",
+            Self::DefcalGrammar => "'defcalgrammar'",
+            Self::CalBody(_) => "calibration block",
             Self::Eof => "end of file",
         }
     }

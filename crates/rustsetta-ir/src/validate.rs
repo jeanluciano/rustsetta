@@ -81,7 +81,9 @@ fn validate_block(
                     ));
                 }
             }
-            Instruction::Barrier { qubits, span } | Instruction::Delay { qubits, span, .. } | Instruction::DefcalStub { qubits, span, .. } => {
+            Instruction::Barrier { qubits, span }
+            | Instruction::Delay { qubits, span, .. }
+            | Instruction::PulseDefcal { qubits, span, .. } => {
                 for &q in qubits {
                     if q >= num_qubits {
                         diags.push(Diagnostic::error(
@@ -159,14 +161,13 @@ fn validate_block(
             Instruction::Box { body, .. } => {
                 validate_block(body, num_qubits, num_clbits, source_map, diags);
             }
-            // Nop/End/Output/DefcalGrammar/CalBlock/PulseDefcal carry no
+            // Nop/End/Output/DefcalGrammar/CalBlock carry no
             // qubit/clbit references to bounds-check.
             Instruction::Nop { .. }
             | Instruction::End { .. }
             | Instruction::Output { .. }
             | Instruction::DefcalGrammar { .. }
-            | Instruction::CalBlock { .. }
-            | Instruction::PulseDefcal { .. } => {}
+            | Instruction::CalBlock { .. } => {}
         }
     }
 }

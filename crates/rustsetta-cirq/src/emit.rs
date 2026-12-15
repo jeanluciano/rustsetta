@@ -176,9 +176,6 @@ fn emit_instruction_into(
                 reason: "switch statements are not representable in Cirq v0.1".to_string(),
             });
         }
-        Instruction::DefcalStub { .. } => {
-            // defcal stubs are calibration metadata with no unitary semantics; emit nothing.
-        }
         Instruction::Nop { .. } => {
             return Err(CirqEmitError::UnsupportedConstruct {
                 construct: "nop".to_string(),
@@ -206,19 +203,22 @@ fn emit_instruction_into(
         Instruction::DefcalGrammar { .. } => {
             return Err(CirqEmitError::UnsupportedConstruct {
                 construct: "defcalgrammar".to_string(),
-                reason: "defcal grammar is not representable in Cirq v0.1".to_string(),
+                reason: "OpenPulse/calibration constructs require a pulse-capable backend"
+                    .to_string(),
             });
         }
         Instruction::CalBlock { .. } => {
             return Err(CirqEmitError::UnsupportedConstruct {
                 construct: "calblock".to_string(),
-                reason: "calibration blocks have no Cirq representation".to_string(),
+                reason: "OpenPulse/calibration constructs require a pulse-capable backend"
+                    .to_string(),
             });
         }
         Instruction::PulseDefcal { .. } => {
             return Err(CirqEmitError::UnsupportedConstruct {
-                construct: "pulsedecal".to_string(),
-                reason: "pulse defcals are not representable in Cirq v0.1".to_string(),
+                construct: "pulse_defcal".to_string(),
+                reason: "OpenPulse/calibration constructs require a pulse-capable backend"
+                    .to_string(),
             });
         }
     }

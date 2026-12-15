@@ -27,7 +27,7 @@
 //! * **ParamExpr**: `{"kind": "const", "value": f}` · `{"kind": "symbol", "name": s}` ·
 //!   `{"kind": "neg", "expr": e}` · `{"kind": "add"|"sub"|"mul"|"div", "left": e, "right": e}` ·
 //!   `{"kind": "pow", "base": e, "exp": e}`
-//! * **Instruction**: `{"op": "gate"|"measure"|"reset"|"barrier"|"delay"|"if_else"|"defcal_stub", ...}`
+//! * **Instruction**: `{"op": "gate"|"measure"|"reset"|"barrier"|"delay"|"if_else"|"pulse_defcal"|..., ...}`
 //!   (gate carries `name`, `params`, `qubits`, `adjoint`, `power`, `controls`; delay
 //!   carries `duration` (a ParamExpr) and `unit`).
 //! * **CircuitIr**: `num_qubits`, `num_clbits`, `qregs`, `cregs`, `input_params`,
@@ -161,7 +161,7 @@ fn condition_to_py(cond: &rustsetta_ir::ClassicalCondition) -> Value {
 
 /// Builds a Python dict from an [`Instruction`].
 ///
-/// Tagged by `"op"` (`gate`/`measure`/`reset`/`barrier`/`delay`/`if_else`/`defcal_stub`).
+/// Tagged by `"op"` (`gate`/`measure`/`reset`/`barrier`/`delay`/`if_else`/`pulse_defcal`/etc.).
 /// Gate instructions carry `name`, `params` (list of ParamExpr dicts), `qubits`,
 /// `adjoint`, `power` (ParamExpr), and `controls` (list of `"pos"`/`"neg"`). Delay
 /// instructions carry `duration` (ParamExpr) and `unit`. `IfElse` nests `then_body` /
@@ -219,11 +219,6 @@ fn instruction_to_py(instr: &Instruction) -> Value {
             })).collect::<Vec<_>>(),
             "default": default.as_ref().map(|d| d.iter().map(instruction_to_py).collect::<Vec<_>>()),
         }),
-        Instruction::DefcalStub { name, qubits, .. } => serde_json::json!({
-            "op": "defcal_stub",
-            "name": name,
-            "qubits": qubits,
-        }),
         Instruction::Nop { .. } => serde_json::json!({
             "op": "nop",
         }),
@@ -247,11 +242,13 @@ fn instruction_to_py(instr: &Instruction) -> Value {
             "op": "calblock",
             "text": text,
         }),
-        Instruction::PulseDefcal { name, qubits, block, .. } => serde_json::json!({
-            "op": "pulsedecal",
+        Instruction::PulseDefcal { name, qubits, params, return_ty, body, .. } => serde_json::json!({
+            "op": "pulse_defcal",
             "name": name,
             "qubits": qubits,
-            "block": block,
+            "params": params,
+            "return_ty": return_ty,
+            "body": body,
         }),
     }
 }

@@ -21,7 +21,7 @@
   },
   "defcal.qasm": {
     "reference_parses": true,
-    "rustsetta": "deferred"
+    "rustsetta": "compiles"
   },
   "gateteleport.qasm": {
     "reference_parses": true,
@@ -69,7 +69,7 @@
   },
   "t1.qasm": {
     "reference_parses": true,
-    "rustsetta": "deferred"
+    "rustsetta": "error"
   },
   "teleport.qasm": {
     "reference_parses": true,

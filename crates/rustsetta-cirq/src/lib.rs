@@ -270,4 +270,26 @@ mod tests {
         let err = emit_circuit_value(&ir).unwrap_err();
         assert!(matches!(err, CirqEmitError::SymbolicDuration));
     }
+
+    #[test]
+    fn rejects_openpulse_calibration_constructs() {
+        for (src, expected_construct) in [
+            ("OPENQASM 3.0;\ndefcalgrammar \"openpulse\";\n", "defcalgrammar"),
+            ("OPENQASM 3.0;\ncal { frame f = newframe($0); }\n", "calblock"),
+            ("OPENQASM 3.0;\ndefcal x $0 { play drive($0), gaussian(...); }\n", "pulse_defcal"),
+        ] {
+            let ir = compile_qasm3(src).expect("calibration source should lower to IR");
+            let err = emit_circuit_value(&ir).unwrap_err();
+            match err {
+                CirqEmitError::UnsupportedConstruct { construct, reason } => {
+                    assert_eq!(construct, expected_construct);
+                    assert!(
+                        reason.contains("pulse-capable backend"),
+                        "unexpected reason: {reason}"
+                    );
+                }
+                other => panic!("expected UnsupportedConstruct for `{src}`, got {other:?}"),
+            }
+        }
+    }
 }

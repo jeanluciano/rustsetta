@@ -500,4 +500,83 @@ mod tests {
             "durationof without parentheses should fail syntax check"
         );
     }
+
+    #[test]
+    fn parses_defcalgrammar_cal_and_pulse_defcal() {
+        let src = r#"
+            defcalgrammar "openpulse";
+            cal {
+                // line comment with } inside
+                /* block comment with } inside */
+                frame f = newframe($0, "ch}");
+                { nested_pulse(); }
+            }
+            defcal rz(angle[20] theta) q {
+                shift_phase drive(q), -theta;
+            }
+            defcal measure $0 -> bit {
+                play measure($0), flat_top_gaussian(...);
+                return threshold(iq, 1234);
+            }
+            defcal reset $0 {}
+            defcal delay[10ns] $0 {}
+        "#;
+        // Note: `defcal delay` with standard signature (`defcal delay(duration d) $0 {}`):
+        let src = src.replace("defcal delay[10ns] $0 {}", "defcal delay(duration d) $0 {}");
+        let parsed = parse_qasm3_source(&src);
+        assert!(parsed.errors.is_empty(), "unexpected errors: {:?}", parsed.errors);
+        assert_eq!(parsed.program.stmts.len(), 6);
+
+        assert!(matches!(
+            &parsed.program.stmts[0],
+            ast::Stmt::DefcalGrammar { grammar, .. } if grammar == "openpulse"
+        ));
+        assert!(matches!(
+            &parsed.program.stmts[1],
+            ast::Stmt::CalBlock { text, .. }
+                if text.contains("newframe($0, \"ch}\")")
+                    && text.contains("{ nested_pulse(); }")
+                    && !text.contains("line comment")
+                    && !text.contains("block comment")
+        ));
+        assert!(matches!(
+            &parsed.program.stmts[2],
+            ast::Stmt::PulseDefcal { name, params, return_type: None, body, .. }
+                if name.name == "rz"
+                    && params == &vec!["angle[20] theta".to_string()]
+                    && body == &vec!["shift_phase drive(q), -theta;".to_string()]
+        ));
+        assert!(matches!(
+            &parsed.program.stmts[3],
+            ast::Stmt::PulseDefcal { name, params, return_type: Some(rt), body, .. }
+                if name.name == "measure"
+                    && params.is_empty()
+                    && rt == "bit"
+                    && body.len() == 2
+        ));
+        assert!(matches!(
+            &parsed.program.stmts[4],
+            ast::Stmt::PulseDefcal { name, body, .. }
+                if name.name == "reset" && body.is_empty()
+        ));
+        assert!(matches!(
+            &parsed.program.stmts[5],
+            ast::Stmt::PulseDefcal { name, params, .. }
+                if name.name == "delay" && params == &vec!["duration d".to_string()]
+        ));
+    }
+
+    #[test]
+    fn reports_unterminated_calibration_block() {
+        let bad = "OPENQASM 3.0;\ncal { frame f = newframe($0);\n";
+        let parsed = parse_qasm3_source(bad);
+        assert!(
+            parsed
+                .errors
+                .iter()
+                .any(|e| e.message.contains("unterminated calibration block")),
+            "expected unterminated calibration block error, got {:?}",
+            parsed.errors
+        );
+    }
 }

@@ -54,14 +54,14 @@ mutual
     | ifElse (clbits : List UInt32) (thenBody elseBody : List Instruction)
     | while (clbits : List UInt32) (body : List Instruction)
     | switch (clbits : List UInt32) (cases : List SwitchCase) (default : Option (List Instruction))
-    | defcalStub (name : String) (qubits : List UInt32)
     | nop
     | box (body : List Instruction)
     | end
     | output (name : String) (value : ConstVal)
     | defcalGrammar (grammar : String)
     | calBlock (text : String)
-    | pulseDefcal (name : String) (qubits : List UInt32) (block : String)
+    | pulseDefcal (name : String) (qubits : List UInt32) (params : List String)
+        (returnTy : Option String) (body : List String)
     deriving Repr, BEq
 end
 

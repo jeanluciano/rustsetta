@@ -183,9 +183,6 @@ pub fn to_stim_circuit_with(
             Instruction::Switch { .. } => {
                 return Err(StimEmitError::UnsupportedConstruct("switch".to_string()))
             }
-            Instruction::DefcalStub { name, .. } => {
-                return Err(StimEmitError::NonCliffordGate(format!("defcal:{name}")))
-            }
             Instruction::Nop { .. } => {
                 return Err(StimEmitError::UnsupportedConstruct("nop".to_string()))
             }
@@ -199,13 +196,19 @@ pub fn to_stim_circuit_with(
                 return Err(StimEmitError::UnsupportedConstruct("output".to_string()))
             }
             Instruction::DefcalGrammar { .. } => {
-                return Err(StimEmitError::UnsupportedConstruct("defcalgrammar".to_string()))
+                return Err(StimEmitError::UnsupportedConstruct(
+                    "defcalgrammar (OpenPulse/calibration constructs require a pulse-capable backend)".to_string(),
+                ))
             }
             Instruction::CalBlock { .. } => {
-                return Err(StimEmitError::UnsupportedConstruct("calblock".to_string()))
+                return Err(StimEmitError::UnsupportedConstruct(
+                    "calblock (OpenPulse/calibration constructs require a pulse-capable backend)".to_string(),
+                ))
             }
             Instruction::PulseDefcal { .. } => {
-                return Err(StimEmitError::UnsupportedConstruct("pulsedecal".to_string()))
+                return Err(StimEmitError::UnsupportedConstruct(
+                    "pulse_defcal (OpenPulse/calibration constructs require a pulse-capable backend)".to_string(),
+                ))
             }
         }
     }
@@ -573,5 +576,27 @@ mod tests {
         );
         let text = to_stim_circuit(&ir).expect("barrier should emit");
         assert!(text.contains("TICK"), "got: {text}");
+    }
+
+    #[test]
+    fn rejects_openpulse_calibration_constructs() {
+        for (src, needle) in [
+            ("OPENQASM 3.0;\ndefcalgrammar \"openpulse\";\n", "defcalgrammar"),
+            ("OPENQASM 3.0;\ncal { frame f = newframe($0); }\n", "calblock"),
+            ("OPENQASM 3.0;\ndefcal x $0 { play drive($0), gaussian(...); }\n", "pulse_defcal"),
+        ] {
+            let ir = compile(src);
+            let err = to_stim_circuit(&ir).unwrap_err();
+            match err {
+                StimEmitError::UnsupportedConstruct(msg) => {
+                    assert!(msg.contains(needle), "expected {needle} in {msg}");
+                    assert!(
+                        msg.contains("pulse-capable backend"),
+                        "expected actionable hint in {msg}"
+                    );
+                }
+                other => panic!("expected UnsupportedConstruct for `{src}`, got {other:?}"),
+            }
+        }
     }
 }

@@ -199,8 +199,12 @@ pub fn schedule_block(
                     scheduler.advance_clbit(c, m);
                 }
             }
-            Instruction::DefcalStub { qubits, .. } => {
+            Instruction::PulseDefcal { qubits, .. } => {
                 let m = scheduler.place(qubits, &[]);
+                push_op(&mut moments, m, instruction.clone());
+            }
+            Instruction::DefcalGrammar { .. } | Instruction::CalBlock { .. } => {
+                let m = scheduler.num_moments().saturating_sub(1);
                 push_op(&mut moments, m, instruction.clone());
             }
             Instruction::Box { body, .. } => {
@@ -210,10 +214,7 @@ pub fn schedule_block(
             }
             Instruction::Nop { .. }
             | Instruction::End { .. }
-            | Instruction::Output { .. }
-            | Instruction::DefcalGrammar { .. }
-            | Instruction::CalBlock { .. }
-            | Instruction::PulseDefcal { .. } => {}
+            | Instruction::Output { .. } => {}
         }
     }
 

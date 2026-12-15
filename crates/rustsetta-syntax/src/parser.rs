@@ -3,10 +3,11 @@ use crate::lexer::lex_source;
 use crate::span::{FileId, SourceSpan};
 use crate::token::{SyntaxError, Token, TokenKind};
 
-pub fn parse_tokens(file_id: FileId, tokens: Vec<Token>) -> (Program, Vec<SyntaxError>) {
-    // The parser's `peek` relies on the token stream ending with an `Eof` token.
-    // Internal callers (the lexer) always append one, but `parse_tokens` is public,
-    // so normalize the input here rather than panicking on a caller-supplied stream.
+pub fn parse_tokens_with_source(
+    file_id: FileId,
+    source: Option<&str>,
+    tokens: Vec<Token>,
+) -> (Program, Vec<SyntaxError>) {
     let mut tokens = tokens;
     if tokens
         .last()
@@ -19,32 +20,38 @@ pub fn parse_tokens(file_id: FileId, tokens: Vec<Token>) -> (Program, Vec<Syntax
             span,
         });
     }
-    let mut parser = Parser::new(file_id, tokens);
+    let mut parser = Parser::new(file_id, tokens, source);
     let program = parser.parse_program();
     (program, parser.errors)
 }
 
+pub fn parse_tokens(file_id: FileId, tokens: Vec<Token>) -> (Program, Vec<SyntaxError>) {
+    parse_tokens_with_source(file_id, None, tokens)
+}
+
 pub fn parse_file(file_id: FileId, source: &str) -> (Program, Vec<SyntaxError>) {
     let (tokens, mut lex_errors) = lex_source(file_id, source);
-    let (program, parse_errors) = parse_tokens(file_id, tokens);
+    let (program, parse_errors) = parse_tokens_with_source(file_id, Some(source), tokens);
     lex_errors.extend(parse_errors);
     (program, lex_errors)
 }
 
-struct Parser {
+struct Parser<'a> {
     file_id: FileId,
     tokens: Vec<Token>,
     pos: usize,
     errors: Vec<SyntaxError>,
+    source: Option<&'a str>,
 }
 
-impl Parser {
-    fn new(file_id: FileId, tokens: Vec<Token>) -> Self {
+impl<'a> Parser<'a> {
+    fn new(file_id: FileId, tokens: Vec<Token>, source: Option<&'a str>) -> Self {
         Self {
             file_id,
             tokens,
             pos: 0,
             errors: Vec::new(),
+            source,
         }
     }
 
@@ -70,11 +77,11 @@ impl Parser {
     }
 
     fn bump(&mut self) -> Token {
-        let tok = self.peek().clone();
+        let token = self.peek().clone();
         if !self.at_eof() {
             self.pos += 1;
         }
-        tok
+        token
     }
 
     fn eat(&mut self, expected: &TokenKind) -> Option<Token> {
@@ -106,10 +113,10 @@ impl Parser {
     fn expect_ident(&mut self) -> Result<Ident, ()> {
         match self.peek_kind().clone() {
             TokenKind::Ident(name) => {
-                let tok = self.bump();
+                let token = self.bump();
                 Ok(Ident {
                     name,
-                    span: tok.span,
+                    span: token.span,
                 })
             }
             _ => {
@@ -153,7 +160,9 @@ impl Parser {
             }
         }
     }
-
+    fn slice_span(&self, span: SourceSpan) -> Option<&str> {
+        self.source?.get(span.start as usize..span.end as usize)
+    }
     fn parse_program(&mut self) -> Program {
         let start_span = self.peek().span;
         let version = if matches!(self.peek_kind(), TokenKind::OpenQasm) {
@@ -277,7 +286,9 @@ impl Parser {
             TokenKind::Input => self.parse_input_decl(),
             TokenKind::Let => self.parse_alias_decl(),
             TokenKind::Gate => self.parse_gate_decl(),
-            TokenKind::Defcal => self.parse_defcal_stub(),
+            TokenKind::Defcal => self.parse_pulse_calibration_defcal(),
+            TokenKind::DefcalGrammar => self.parse_defcal_grammar(),
+            TokenKind::Cal => self.parse_calibration_block(),
             TokenKind::Measure => self.parse_measure_stmt(),
             TokenKind::Reset => self.parse_reset_stmt(),
             TokenKind::Barrier => self.parse_barrier_stmt(),
@@ -378,9 +389,9 @@ impl Parser {
     }
 
     fn parse_include(&mut self) -> Result<Stmt, ()> {
-        let kw = self.bump();
-        let path_tok = self.peek().clone();
-        let path = match path_tok.kind {
+        let keyword = self.bump();
+        let path_token = self.peek().clone();
+        let path = match path_token.kind {
             TokenKind::StringLit(s) => {
                 self.bump();
                 s
@@ -389,9 +400,9 @@ impl Parser {
                 self.errors.push(SyntaxError {
                     message: format!(
                         "expected file path string after 'include', found {}",
-                        path_tok.kind.description()
+                        path_token.kind.description()
                     ),
-                    span: path_tok.span,
+                    span: path_token.span,
                     hint: Some("Example: include \"stdgates.inc\";".to_string()),
                 });
                 return Err(());
@@ -400,10 +411,182 @@ impl Parser {
         let semi = self.expect(&TokenKind::Semi)?;
         Ok(Stmt::Include {
             path,
-            span: kw.span.merge(semi.span),
+            span: keyword.span.merge(semi.span),
+        })
+    }
+    fn parse_raw_cal_braces(&mut self) -> Result<(String, SourceSpan), ()> {
+        let lbrace = self.expect(&TokenKind::LBrace)?;
+        let raw = match self.peek_kind().clone() {
+            TokenKind::CalBody(text) => {
+                self.bump();
+                text
+            }
+            _ => String::new(),
+        };
+        let rbrace = self.expect(&TokenKind::RBrace)?;
+        Ok((raw, lbrace.span.merge(rbrace.span)))
+    }
+    fn parse_defcal_grammar(&mut self) -> Result<Stmt, ()> {
+        let keyword = self.bump();
+        let grammar_token = self.peek().clone();
+        let grammar = match grammar_token.kind {
+            TokenKind::StringLit(s) => {
+                self.bump();
+                s
+            }
+            _ => {
+                self.errors.push(SyntaxError {
+                    message: format!(
+                        "expected calibration grammar string after 'defcalgrammar', found {}",
+                        grammar_token.kind.description()
+                    ),
+                    span: grammar_token.span,
+                    hint: Some("Example: defcalgrammar \"openpulse\";".to_string()),
+                });
+                return Err(());
+            }
+        };
+        let semi = self.expect(&TokenKind::Semi)?;
+        Ok(Stmt::DefcalGrammar {
+            span: keyword.span.merge(semi.span),
+            grammar,
         })
     }
 
+    fn parse_calibration_block(&mut self) -> Result<Stmt, ()> {
+        let keyword = self.bump();
+        let (raw, brace_span) = self.parse_raw_cal_braces()?;
+        Ok(Stmt::CalBlock {
+            text: raw.trim().to_string(),
+            span: keyword.span.merge(brace_span),
+        })
+    }
+
+    fn parse_defcal_target(&mut self) -> Result<Ident, ()> {
+        let token = self.peek().clone();
+        match token.kind {
+            TokenKind::Ident(name) => {
+                self.bump();
+                Ok(Ident {
+                    name,
+                    span: token.span,
+                })
+            }
+            TokenKind::Measure => {
+                self.bump();
+                Ok(Ident {
+                    name: "measure".into(),
+                    span: token.span,
+                })
+            }
+            TokenKind::Reset => {
+                self.bump();
+                Ok(Ident {
+                    name: "reset".into(),
+                    span: token.span,
+                })
+            }
+            TokenKind::Delay => {
+                self.bump();
+                Ok(Ident {
+                    name: "delay".into(),
+                    span: token.span,
+                })
+            }
+            _ => {
+                self.errors.push(SyntaxError {
+                    message: format!(
+                        "expected calibration target name, found {}",
+                        token.kind.description()
+                    ),
+                    span: token.span,
+                    hint: None,
+                });
+                Err(())
+            }
+        }
+    }
+
+    fn parse_defcal_parameters(&mut self) -> Result<Vec<String>, ()> {
+        let mut parameters = Vec::new();
+        if self.eat(&TokenKind::LParen).is_some() {
+            let mut paren_depth = 0usize;
+            let mut bracket_depth = 0usize;
+            let mut item_start: Option<SourceSpan> = None;
+            let mut item_end: Option<SourceSpan> = None;
+            while !self.at_eof() {
+                let at_top = paren_depth == 0 && bracket_depth == 0;
+                if at_top && matches!(self.peek_kind(), TokenKind::RParen | TokenKind::Comma) {
+                    if let (Some(start), Some(end)) = (item_start.take(), item_end.take()) {
+                        if let Some(slice) = self.slice_span(start.merge(end)) {
+                            let trimmed = slice.trim();
+                            if !trimmed.is_empty() {
+                                parameters.push(trimmed.to_string());
+                            }
+                        }
+                    }
+                    if self.eat(&TokenKind::Comma).is_some() {
+                        continue;
+                    }
+                    break;
+                }
+                let token = self.bump();
+
+                match token.kind {
+                    TokenKind::LParen => paren_depth += 1,
+                    TokenKind::RParen => paren_depth = paren_depth.saturating_sub(1),
+                    TokenKind::LBracket => bracket_depth += 1,
+                    TokenKind::RBracket => bracket_depth = bracket_depth.saturating_sub(1),
+                    _ => {}
+                }
+                item_start.get_or_insert(token.span);
+                item_end = Some(token.span);
+            }
+            self.expect(&TokenKind::RParen)?;
+        }
+        Ok(parameters)
+    }
+
+    fn parse_pulse_calibration_defcal(&mut self) -> Result<Stmt, ()> {
+        let keyword = self.bump();
+        let name = self.parse_defcal_target()?;
+        let params = self.parse_defcal_parameters()?;
+
+        let mut qubits = Vec::new();
+        while !self.at_eof() && !matches!(self.peek_kind(), TokenKind::LBrace | TokenKind::Arrow) {
+            qubits.push(self.parse_gate_operand()?);
+            if self.eat(&TokenKind::Comma).is_none() {
+                break;
+            }
+        }
+
+        let return_type = if self.eat(&TokenKind::Arrow).is_some() {
+            let token_type = self.parse_type_spec()?;
+            let text = self
+                .slice_span(token_type.span)
+                .map(|s| s.trim().to_string())
+                .unwrap_or_else(|| format!("{:?}", token_type.scalar).to_lowercase());
+            Some(text)
+        } else {
+            None
+        };
+
+        let (raw, brace_span) = self.parse_raw_cal_braces()?;
+        let body: Vec<String> = raw
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+            .map(str::to_string)
+            .collect();
+        Ok(Stmt::PulseDefcal {
+            name,
+            params,
+            qubits,
+            return_type,
+            body,
+            span: keyword.span.merge(brace_span),
+        })
+    }
     fn parse_type_spec(&mut self) -> Result<TypeSpec, ()> {
         let tok = self.peek().clone();
         let scalar = match tok.kind {
@@ -634,55 +817,6 @@ impl Parser {
         })
     }
 
-    fn parse_defcal_stub(&mut self) -> Result<Stmt, ()> {
-        let kw = self.bump(); // defcal
-        let name = self.expect_ident()?;
-
-        // Skip optional parameter list `(...)`
-        if self.eat(&TokenKind::LParen).is_some() {
-            let mut depth = 1usize;
-            while !self.at_eof() && depth > 0 {
-                match self.bump().kind {
-                    TokenKind::LParen => depth += 1,
-                    TokenKind::RParen => depth -= 1,
-                    _ => {}
-                }
-            }
-        }
-
-        let mut qubits = Vec::new();
-        while !self.at_eof() && !matches!(self.peek_kind(), TokenKind::LBrace | TokenKind::Arrow) {
-            qubits.push(self.parse_gate_operand()?);
-            if self.eat(&TokenKind::Comma).is_none() {
-                break;
-            }
-        }
-
-        // Optional `-> return_type`
-        if self.eat(&TokenKind::Arrow).is_some() {
-            let _ = self.parse_type_spec()?;
-        }
-
-        // Consume opaque pulse calibration body `{ ... }`
-        let lbrace = self.expect(&TokenKind::LBrace)?;
-        let mut depth = 1usize;
-        let mut end_span = lbrace.span;
-        while !self.at_eof() && depth > 0 {
-            let tok = self.bump();
-            end_span = tok.span;
-            match tok.kind {
-                TokenKind::LBrace => depth += 1,
-                TokenKind::RBrace => depth -= 1,
-                _ => {}
-            }
-        }
-        Ok(Stmt::DefcalStub {
-            name,
-            qubits,
-            span: kw.span.merge(end_span),
-        })
-    }
-
     fn parse_modified_call_or_gphase(&mut self) -> Result<Stmt, ()> {
         let start_span = self.peek().span;
         let mut modifiers = Vec::new();
@@ -869,10 +1003,7 @@ impl Parser {
                     _ => {
                         let found = self.peek();
                         self.errors.push(SyntaxError {
-                            message: format!(
-                                "expected '=', found {}",
-                                found.kind.description()
-                            ),
+                            message: format!("expected '=', found {}", found.kind.description()),
                             span: found.span,
                             hint: None,
                         });
@@ -1251,7 +1382,11 @@ impl Parser {
         };
         let ident = self.expect_ident()?; // the parameter's own name
         let span = start.merge(ident.span);
-        Ok(DefParameter { ty, name: ident, span })
+        Ok(DefParameter {
+            ty,
+            name: ident,
+            span,
+        })
     }
 
     fn parse_return_stmt(&mut self) -> Result<Stmt, ()> {
@@ -1567,7 +1702,8 @@ impl Parser {
         first: Option<Expr>,
         closing: &TokenKind,
     ) -> Result<RangeExpr, ()> {
-        let mut range = self.parse_range_tail_inner(start_span, colon_span, first, false, closing)?;
+        let mut range =
+            self.parse_range_tail_inner(start_span, colon_span, first, false, closing)?;
         let end_tok = self.expect(closing)?;
         range.span = start_span.merge(end_tok.span);
         Ok(range)
@@ -1799,7 +1935,10 @@ impl Parser {
                 // `quantumCallExpression` (`h q`, `rz(pi/2) q`, `cx $0, $1`). No valid infix
                 // operator in OpenQASM 3.0 starts with an identifier or `$N`, so this
                 // lookahead never mis-fires on ordinary expressions.
-                if matches!(self.peek_kind(), TokenKind::Ident(_) | TokenKind::HardwareQubit(_)) {
+                if matches!(
+                    self.peek_kind(),
+                    TokenKind::Ident(_) | TokenKind::HardwareQubit(_)
+                ) {
                     let mut qubits = Vec::new();
                     loop {
                         qubits.push(self.parse_gate_operand()?);
@@ -1858,7 +1997,6 @@ impl Parser {
             }
         }
     }
-
     fn parse_array_literal(&mut self) -> Result<Expr, ()> {
         let lbrace = self.expect(&TokenKind::LBrace)?;
         let mut elems = Vec::new();
