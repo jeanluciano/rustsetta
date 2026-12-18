@@ -123,13 +123,16 @@ pub fn lint_neutral_atom(
                 }
             }
             Instruction::Delay {
-                duration, qubits, span, ..
+                duration,
+                qubits,
+                span,
+                ..
             } => {
                 for &q in qubits {
                     match duration.value.as_const() {
                         Some(ns_per_unit) => {
                             // Convert to nanoseconds.
-                            if let Some(mult) = unit_multiplier_ns(duration.unit) {
+                            if let Some(mult) = duration.unit.ns_multiplier() {
                                 let ns = ns_per_unit * mult;
                                 let acc = idle_ns.entry(q).or_insert(0.0);
                                 *acc += ns;
@@ -180,20 +183,6 @@ pub fn lint_neutral_atom(
     }
 
     diags
-}
-
-/// Converts a [`TimeUnit`] to nanoseconds per unit.
-///
-/// Returns `None` for `Dt` (hardware-dependent, no universal ns value).
-fn unit_multiplier_ns(unit: TimeUnit) -> Option<f64> {
-    match unit {
-        TimeUnit::Dt => None,
-        TimeUnit::Ps => Some(1e-6),
-        TimeUnit::Ns => Some(1.0),
-        TimeUnit::Us => Some(1e3),
-        TimeUnit::Ms => Some(1e6),
-        TimeUnit::S => Some(1e9),
-    }
 }
 
 #[cfg(test)]
@@ -298,6 +287,10 @@ mod tests {
         };
         let parsed = rustsetta_syntax::parse_qasm3_source(src);
         let diags = lint_neutral_atom(&parsed.source_map, &ir, &cfg);
-        assert!(diags.is_empty(), "dt delay should not be linted, got {:?}", diags);
+        assert!(
+            diags.is_empty(),
+            "dt delay should not be linted, got {:?}",
+            diags
+        );
     }
 }

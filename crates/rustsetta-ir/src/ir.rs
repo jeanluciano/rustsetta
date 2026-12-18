@@ -109,40 +109,55 @@ impl ParamExpr {
                 Self::Neg(double) => *double,
                 other => Self::Neg(Box::new(other)),
             },
-            Self::Add(a, b) => match (a.simplify(), b.simplify()) {
-                (Self::Const(x), Self::Const(y)) => Self::Const(x + y),
-                (lhs, rhs) if lhs.is_zero() => rhs,
-                (lhs, rhs) if rhs.is_zero() => lhs,
-                (lhs, rhs) => Self::Add(Box::new(lhs), Box::new(rhs)),
-            },
-            Self::Sub(a, b) => match (a.simplify(), b.simplify()) {
-                (Self::Const(x), Self::Const(y)) => Self::Const(x - y),
-                (lhs, rhs) if rhs.is_zero() => lhs,
-                (lhs, rhs) if lhs.is_zero() => Self::Neg(Box::new(rhs)).simplify(),
-                (lhs, rhs) => Self::Sub(Box::new(lhs), Box::new(rhs)),
-            },
-            Self::Mul(a, b) => match (a.simplify(), b.simplify()) {
-                (Self::Const(x), Self::Const(y)) => Self::Const(x * y),
-                (lhs, rhs) if lhs.is_zero() || rhs.is_zero() => Self::Const(0.0),
-                (lhs, rhs) if lhs.is_one() => rhs,
-                (lhs, rhs) if rhs.is_one() => lhs,
-                (Self::Const(c), rhs) if (c + 1.0).abs() < f64::EPSILON => rhs.negate(),
-                (lhs, Self::Const(c)) if (c + 1.0).abs() < f64::EPSILON => lhs.negate(),
-                (lhs, rhs) => Self::Mul(Box::new(lhs), Box::new(rhs)),
-            },
-            Self::Div(a, b) => match (a.simplify(), b.simplify()) {
-                (Self::Const(x), Self::Const(y)) if y != 0.0 => Self::Const(x / y),
-                (lhs, _) if lhs.is_zero() => Self::Const(0.0),
-                (lhs, rhs) if rhs.is_one() => lhs,
-                (lhs, rhs) => Self::Div(Box::new(lhs), Box::new(rhs)),
-            },
-            Self::Pow(a, b) => match (a.simplify(), b.simplify()) {
-                (Self::Const(x), Self::Const(y)) => Self::Const(x.powf(y)),
-                (_, rhs) if rhs.is_zero() => Self::Const(1.0),
-                (lhs, rhs) if rhs.is_one() => lhs,
-                (lhs, rhs) => Self::Pow(Box::new(lhs), Box::new(rhs)),
-            },
+            Self::Add(a, b) => Self::add(a.simplify(), b.simplify()),
+            Self::Sub(a, b) => Self::substract(a.simplify(), b.simplify()),
+            Self::Mul(a, b) => Self::multiply(a.simplify(), b.simplify()),
+            Self::Div(a, b) => Self::divide(a.simplify(), b.simplify()),
+            Self::Pow(a, b) => Self::pow(a.simplify(), b.simplify()),
             other => other,
+        }
+    }
+    pub fn add(lhs: Self, rhs: Self) -> ParamExpr {
+        match (lhs, rhs) {
+            (Self::Const(x), Self::Const(y)) => Self::Const(x + y),
+            (lhs, rhs) if lhs.is_zero() => rhs,
+            (lhs, rhs) if rhs.is_zero() => lhs,
+            (lhs, rhs) => Self::Add(Box::new(lhs), Box::new(rhs)),
+        }
+    }
+    pub fn substract(lhs: Self, rhs: Self) -> ParamExpr {
+        match (lhs, rhs) {
+            (Self::Const(x), Self::Const(y)) => Self::Const(x - y),
+            (lhs, rhs) if rhs.is_zero() => lhs,
+            (lhs, rhs) if lhs.is_zero() => Self::Neg(Box::new(rhs)).simplify(),
+            (lhs, rhs) => Self::Sub(Box::new(lhs), Box::new(rhs)),
+        }
+    }
+    pub fn multiply(lhs: Self, rhs: Self) -> ParamExpr {
+        match (lhs, rhs) {
+            (Self::Const(x), Self::Const(y)) => Self::Const(x * y),
+            (lhs, rhs) if lhs.is_zero() || rhs.is_zero() => Self::Const(0.0),
+            (lhs, rhs) if lhs.is_one() => rhs,
+            (lhs, rhs) if rhs.is_one() => lhs,
+            (Self::Const(c), rhs) if (c + 1.0).abs() < f64::EPSILON => rhs.negate(),
+            (lhs, Self::Const(c)) if (c + 1.0).abs() < f64::EPSILON => lhs.negate(),
+            (lhs, rhs) => Self::Mul(Box::new(lhs), Box::new(rhs)),
+        }
+    }
+    pub fn divide(lhs: Self, rhs: Self) -> ParamExpr {
+        match (lhs, rhs) {
+            (Self::Const(x), Self::Const(y)) if y != 0.0 => Self::Const(x / y),
+            (lhs, _) if lhs.is_zero() => Self::Const(0.0),
+            (lhs, rhs) if rhs.is_one() => lhs,
+            (lhs, rhs) => Self::Div(Box::new(lhs), Box::new(rhs)),
+        }
+    }
+    pub fn pow(lhs: Self, rhs: Self) -> ParamExpr {
+        match (lhs, rhs) {
+            (Self::Const(x), Self::Const(y)) => Self::Const(x.powf(y)),
+            (_, rhs) if rhs.is_zero() => Self::Const(1.0),
+            (lhs, rhs) if rhs.is_one() => lhs,
+            (lhs, rhs) => Self::Pow(Box::new(lhs), Box::new(rhs)),
         }
     }
 }
@@ -225,6 +240,9 @@ impl TimeUnit {
             Self::S => Some(1_000_000_000_000.0),
         }
     }
+    pub fn ns_multiplier(self) -> Option<f64> {
+        self.picos_multiplier().map(|pico| pico * 1e-3)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -286,7 +304,10 @@ pub enum ConstVal {
     Float(f64),
     Bool(bool),
     /// Bitstring literal (e.g. `"1010"`), tracked with its declared width.
-    BitString { value: u64, width: u32 },
+    BitString {
+        value: u64,
+        width: u32,
+    },
     Uint(u64),
     Angle(f64),
     Bit(bool),
@@ -297,7 +318,9 @@ pub enum ConstVal {
     /// `clbit_const_env`).
     ClbitRead(ClbitId),
     /// Read of a multi-bit classical register (runtime value).
-    ClbitSliceRead { clbits: Vec<ClbitId> },
+    ClbitSliceRead {
+        clbits: Vec<ClbitId>,
+    },
     /// Compile-time constant array (1D or nested multi-dimensional).
     Array(Vec<ConstVal>),
 }
@@ -331,9 +354,10 @@ impl ConstVal {
             ConstVal::Int(v) => Some(ScalarVal::Int(*v)),
             ConstVal::Float(v) => Some(ScalarVal::Float(*v)),
             ConstVal::Bool(v) => Some(ScalarVal::Bool(*v)),
-            ConstVal::BitString { value, width } => {
-                Some(ScalarVal::BitString { value: *value, width: *width })
-            }
+            ConstVal::BitString { value, width } => Some(ScalarVal::BitString {
+                value: *value,
+                width: *width,
+            }),
             ConstVal::Uint(v) => Some(ScalarVal::Uint(*v)),
             ConstVal::Angle(v) => Some(ScalarVal::Angle(*v)),
             ConstVal::Bit(v) => Some(ScalarVal::Bit(*v)),
