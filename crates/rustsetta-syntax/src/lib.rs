@@ -579,4 +579,34 @@ mod tests {
             parsed.errors
         );
     }
+
+    #[test]
+    fn lazy_literal_parsing_and_token_layout_invariants() {
+        assert!(std::mem::size_of::<TokenKind>() <= 2);
+        assert_eq!(std::mem::size_of::<Token>(), 16);
+
+        let src = r#"
+            OPENQASM 3.0;
+            const int h = 0x1_F;
+            const int b = 0b1010_0101;
+            const int o = 0o7_7;
+            const int d = 1_000;
+            const float f = 1_2.5e-1;
+            delay[1.5e2ns] $42;
+            delay[10µs] $0;
+            bit[4] s = "1010";
+        "#;
+        let (toks, lex_errs) = lexer::lex_source(FileId::ROOT, src);
+        assert!(lex_errs.is_empty(), "unexpected lex errors: {lex_errs:?}");
+        assert!(toks.iter().any(|t| t.kind == TokenKind::Ident && t.text(src) == "h"));
+
+        let parsed = parse_qasm3_source(src);
+        assert!(parsed.errors.is_empty(), "unexpected parse errors: {:?}", parsed.errors);
+
+        let overflow = parse_qasm3_source("OPENQASM 3.0;\nconst int x = 999999999999999999999999;\n");
+        assert!(overflow.errors.iter().any(|e| e.message.contains("overflows 64-bit")));
+
+        let hw_overflow = parse_qasm3_source("OPENQASM 3.0;\nx $99999999999;\n");
+        assert!(hw_overflow.errors.iter().any(|e| e.message.contains("overflows u32")));
+    }
 }

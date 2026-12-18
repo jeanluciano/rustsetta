@@ -25,7 +25,7 @@ impl TimeUnitSuffix {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TokenKind {
     // Keywords
     OpenQasm,
@@ -83,19 +83,17 @@ pub enum TokenKind {
     Cal,
     DefcalGrammar,
 
-    Pragma(String),
-    /// `@annotation` keyword with its rest-of-line payload (grammar's
-    /// `AnnotationKeyword` + `EAT_TO_LINE_END` mode).
-    Annotation(String),
-    CalBody(String),
+    Pragma,
+    Annotation,
+    CalBody,
 
     // Identifiers & literals
-    Ident(String),
-    HardwareQubit(u32),
-    IntLit(i64),
-    FloatLit(f64),
-    DurationLit(f64, TimeUnitSuffix),
-    StringLit(String),
+    Ident,
+    HardwareQubit,
+    IntLit,
+    FloatLit,
+    DurationLit(TimeUnitSuffix),
+    StringLit,
 
     // Delimiters & punctuation
     Semi,
@@ -263,14 +261,14 @@ impl TokenKind {
             Self::NegCtrl => "'negctrl'",
             Self::True => "'true'",
             Self::False => "'false'",
-            Self::Pragma(_) => "'pragma'",
-            Self::Annotation(_) => "'annotation'",
-            Self::Ident(_) => "identifier",
-            Self::HardwareQubit(_) => "hardware qubit",
-            Self::IntLit(_) => "integer literal",
-            Self::FloatLit(_) => "float literal",
-            Self::DurationLit(_, _) => "duration literal",
-            Self::StringLit(_) => "string literal",
+            Self::Pragma => "'pragma'",
+            Self::Annotation => "'annotation'",
+            Self::Ident => "identifier",
+            Self::HardwareQubit => "hardware qubit",
+            Self::IntLit => "integer literal",
+            Self::FloatLit => "float literal",
+            Self::DurationLit(_) => "duration literal",
+            Self::StringLit => "string literal",
             Self::Semi => "';'",
             Self::Comma => "','",
             Self::Colon => "':'",
@@ -318,18 +316,26 @@ impl TokenKind {
             Self::ShrEq => "'>>='",
             Self::Cal => "'cal'",
             Self::DefcalGrammar => "'defcalgrammar'",
-            Self::CalBody(_) => "calibration block",
+            Self::CalBody => "calibration block",
             Self::Eof => "end of file",
         }
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Token {
     pub kind: TokenKind,
     pub span: SourceSpan,
 }
 
+const _: () = assert!(std::mem::size_of::<TokenKind>() <= 2);
+const _: () = assert!(std::mem::size_of::<Token>() == 16);
+impl Token {
+    #[inline]
+    pub fn text<'a>(&self, source: &'a str) -> &'a str {
+        &source[self.span.start as usize..self.span.end as usize]
+    }
+}
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SyntaxError {
     pub message: String,

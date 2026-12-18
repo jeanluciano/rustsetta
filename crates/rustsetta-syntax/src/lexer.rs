@@ -22,7 +22,7 @@ impl<'a> Lexer<'a> {
             file_id,
             source,
             pos: 0,
-            tokens: Vec::new(),
+            tokens: Vec::with_capacity(source.len() / 4),
             errors: Vec::new(),
             pending_cal_block: false,
         }
@@ -88,14 +88,7 @@ impl<'a> Lexer<'a> {
                         hint: Some("Write physical qubits as '$0', '$1', etc.".to_string()),
                     });
                 } else {
-                    match self.source[digit_start..self.pos].parse::<u32>() {
-                        Ok(id) => self.push_tok(TokenKind::HardwareQubit(id), start, self.pos),
-                        Err(_) => self.errors.push(SyntaxError {
-                            message: "hardware qubit index overflows u32".to_string(),
-                            span: self.span(start, self.pos),
-                            hint: None,
-                        }),
-                    }
+                    self.push_tok(TokenKind::HardwareQubit, start, self.pos);
                 }
                 continue;
             }
@@ -120,26 +113,17 @@ impl<'a> Lexer<'a> {
                 continue;
             }
 
-            // `#pragma <text>` consumes the rest of the line as a single token;
-            // `#dim` lexes as `TokenKind::Dim` (used in `arrayReferenceType`).
-            // Any other `#` falls through to the `other =>` arm and keeps its
-            // "unexpected character '#'" error.
             if ch == '#' {
                 self.pos += 1; // consume '#'
                 if self.source[self.pos..].starts_with("pragma") {
                     self.pos += "pragma".len();
-                    let payload_start = self.pos;
                     while let Some(c) = self.peek_char() {
                         if c == '\n' {
                             break;
                         }
                         self.bump();
                     }
-                    let mut payload = self.source[payload_start..self.pos].to_string();
-                    if payload.ends_with('\r') {
-                        payload.pop();
-                    }
-                    self.push_tok(TokenKind::Pragma(payload), start, self.pos);
+                    self.push_tok(TokenKind::Pragma, start, self.pos);
                     continue;
                 }
                 if self.source[self.pos..].starts_with("dim") {
@@ -184,18 +168,13 @@ impl<'a> Lexer<'a> {
                         }
                         break;
                     }
-                    let payload_start = self.pos;
                     while let Some(c) = self.peek_char() {
                         if c == '\n' {
                             break;
                         }
                         self.bump();
                     }
-                    let mut payload = self.source[payload_start..self.pos].to_string();
-                    if payload.ends_with('\r') {
-                        payload.pop();
-                    }
-                    self.push_tok(TokenKind::Annotation(payload), start, self.pos);
+                    self.push_tok(TokenKind::Annotation, start, self.pos);
                     continue;
                 }
                 // Bare '@' (modifier prefix): rewind so the '@' arm handles it.
@@ -212,8 +191,7 @@ impl<'a> Lexer<'a> {
                     }
                 }
                 let text = &self.source[start..self.pos];
-                let kind = TokenKind::from_keyword(text)
-                    .unwrap_or_else(|| TokenKind::Ident(text.to_string()));
+                let kind = TokenKind::from_keyword(text).unwrap_or(TokenKind::Ident);
                 if kind == TokenKind::Cal || kind == TokenKind::Defcal {
                     self.pending_cal_block = true;
                 }
@@ -375,16 +353,9 @@ impl<'a> Lexer<'a> {
         });
     }
 
-    /// Lexes a string literal.
-    ///
-    /// Recognizes the escapes `\n \t \r \\ \" \'`. The OpenQASM 3 grammar does not
-    /// define string escapes, so an unknown escape (e.g. `\q`) is preserved verbatim
-    /// (backslash + character) rather than rejected — a deliberate leniency, not a
-    /// spec compliance claim.
     fn lex_string(&mut self, quote: char) {
         let start = self.pos;
         self.bump();
-        let mut buffer = String::new();
         let mut closed = false;
 
         while let Some(character) = self.bump() {
@@ -392,21 +363,9 @@ impl<'a> Lexer<'a> {
                 closed = true;
                 break;
             }
-            match character {
-                '\\' => match self.bump() {
-                    Some('n') => buffer.push('\n'),
-                    Some('t') => buffer.push('\t'),
-                    Some('r') => buffer.push('\r'),
-                    Some('\\') => buffer.push('\\'),
-                    Some('"') => buffer.push('"'),
-                    Some('\'') => buffer.push('\''),
-                    Some(other) => {
-                        buffer.push('\\');
-                        buffer.push(other);
-                    }
-                    None => break,
-                },
-                other => buffer.push(other),
+            if character == '\\' {
+                self.bump();
+                continue;
             }
         }
         if !closed {
@@ -416,7 +375,7 @@ impl<'a> Lexer<'a> {
                 hint: None,
             });
         }
-        self.push_tok(TokenKind::StringLit(buffer), start, self.pos);
+        self.push_tok(TokenKind::StringLit, start, self.pos);
     }
 
     fn lex_number(&mut self) {
@@ -433,7 +392,6 @@ impl<'a> Lexer<'a> {
                 };
                 if let Some(radix) = radix {
                     self.pos += 2;
-                    let digits_start = self.pos;
                     while let Some(c) = self.peek_char() {
                         if c.is_digit(radix) || c == '_' {
                             self.bump();
@@ -441,21 +399,7 @@ impl<'a> Lexer<'a> {
                             break;
                         }
                     }
-                    let cleaned: String = self.source[digits_start..self.pos]
-                        .chars()
-                        .filter(|&c| c != '_')
-                        .collect();
-                    match i64::from_str_radix(&cleaned, radix) {
-                        Ok(val) => self.push_tok(TokenKind::IntLit(val), start, self.pos),
-                        Err(_) => self.errors.push(SyntaxError {
-                            message: format!(
-                                "invalid base-{radix} integer literal '{}'",
-                                &self.source[start..self.pos]
-                            ),
-                            span: self.span(start, self.pos),
-                            hint: None,
-                        }),
-                    }
+                    self.push_tok(TokenKind::IntLit, start, self.pos);
                     return;
                 }
             }
@@ -499,12 +443,6 @@ impl<'a> Lexer<'a> {
             }
         }
 
-        let num_end = self.pos;
-        let cleaned_num: String = self.source[start..num_end]
-            .chars()
-            .filter(|&c| c != '_')
-            .collect();
-
         // Check for adjacent duration unit suffix (`100ns`, `50dt`, `2.5us`, `10µs`)
         if self.peek_char().is_some_and(is_ident_start) {
             let suffix_start = self.pos;
@@ -517,17 +455,7 @@ impl<'a> Lexer<'a> {
             }
             let suffix = &self.source[suffix_start..self.pos];
             if let Some(unit) = TimeUnitSuffix::from_suffix(suffix) {
-                match cleaned_num.parse::<f64>() {
-                    Ok(val) => self.push_tok(TokenKind::DurationLit(val, unit), start, self.pos),
-                    Err(_) => self.errors.push(SyntaxError {
-                        message: format!(
-                            "invalid numeric value in duration '{}'",
-                            &self.source[start..self.pos]
-                        ),
-                        span: self.span(start, self.pos),
-                        hint: None,
-                    }),
-                }
+                self.push_tok(TokenKind::DurationLit(unit), start, self.pos);
             } else {
                 self.errors.push(SyntaxError {
                     message: format!("unknown duration unit suffix '{suffix}'"),
@@ -539,60 +467,38 @@ impl<'a> Lexer<'a> {
         }
 
         if is_float {
-            match cleaned_num.parse::<f64>() {
-                Ok(val) => self.push_tok(TokenKind::FloatLit(val), start, self.pos),
-                Err(_) => self.errors.push(SyntaxError {
-                    message: format!("invalid float literal '{}'", &self.source[start..self.pos]),
-                    span: self.span(start, self.pos),
-                    hint: None,
-                }),
-            }
+            self.push_tok(TokenKind::FloatLit, start, self.pos);
         } else {
-            match cleaned_num.parse::<i64>() {
-                Ok(val) => self.push_tok(TokenKind::IntLit(val), start, self.pos),
-                Err(_) => self.errors.push(SyntaxError {
-                    message: format!(
-                        "integer literal '{}' overflows 64-bit signed integer",
-                        &self.source[start..self.pos]
-                    ),
-                    span: self.span(start, self.pos),
-                    hint: None,
-                }),
-            }
+            self.push_tok(TokenKind::IntLit, start, self.pos);
         }
     }
     fn lex_cal_block(&mut self, lbrace_start: usize) {
         let body_start = self.pos;
         let mut depth = 1usize;
-        let mut buffer = String::new();
         while let Some(character) = self.peek_char() {
             let second_character = self.peek_second_char();
             match (character, second_character) {
                 ('/', Some('/')) => self.skip_line_comment(),
                 ('/', Some('*')) => {
                     self.skip_block_comment(self.pos);
-                    buffer.push(' ')
                 }
-                ('"' | '\'', _) => self.copy_raw_string(&mut buffer),
+                ('"' | '\'', _) => self.skip_raw_string(),
                 ('{', _) => {
                     self.bump();
                     depth += 1;
-                    buffer.push('{');
                 }
                 ('}', _) => {
                     let rbrace_start = self.pos;
                     self.bump();
                     depth -= 1;
                     if depth == 0 {
-                        self.push_tok(TokenKind::CalBody(buffer), body_start, rbrace_start);
+                        self.push_tok(TokenKind::CalBody, body_start, rbrace_start);
                         self.push_tok(TokenKind::RBrace, rbrace_start, self.pos);
                         return;
                     }
-                    buffer.push('}');
                 }
                 _ => {
                     self.bump();
-                    buffer.push(character);
                 }
             }
         }
@@ -631,15 +537,11 @@ impl<'a> Lexer<'a> {
             });
         }
     }
-    fn copy_raw_string(&mut self, buffer: &mut String) {
+    fn skip_raw_string(&mut self) {
         let Some(quote) = self.bump() else { return };
-        buffer.push(quote);
         while let Some(character) = self.bump() {
-            buffer.push(character);
             if character == '\\' {
-                if let Some(escaped) = self.bump() {
-                    buffer.push(escaped);
-                }
+                self.bump();
             } else if character == quote {
                 break;
             }
